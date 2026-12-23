@@ -28,10 +28,18 @@ TOK = re.compile(r'[가-힣]+|[a-zA-Z][a-zA-Z0-9]*')
 PARTICLES = ('에서는', '에서', '으로', '에게', '까지', '부터', '이나',
              '은', '는', '이', '가', '을', '를', '의', '에', '와', '과',
              '도', '만', '로', '나', '며')
-ENDINGS = ('인가요', '입니까', '하시나요', '하나요', '인가', '나요', '까요', '요')
+ENDINGS = ('인가요', '입니까', '하시나요', '하나요', '뭔가요', '뭔가',
+           '인가', '나요', '까요', '요')
 STOP = {'무엇', '어떻게', '왜', '대해', '설명', '알려', '주세요', '인가', '인지',
         '무엇인가', '어떤', '있는', '있나', '인가요', '해줘', '궁금',
-        '없', '때', '해야', '하', '봐야', '곳', '수', '것', '분', '누구'}
+        '없', '때', '해야', '하', '봐야', '곳', '수', '것', '분', '누구',
+        # 의문사 (v13): '성육신은 뭔가?'에서 '뭔'이 핵심어로 남아
+        # AND 검색이 1건으로 좁혀지던 문제(2026-12-23 캡처) 방지
+        '뭔', '뭐', '뭔가', '뭐가', '뭐야', '뭔지', '어째서', '언제',
+        '어디', '얼마', '몇', '뜻', '의미', '정의', '개념',
+        '뭐지', '뭐예', '뭐예요', '궁금해', '궁금합니다', '궁금해요',
+        '알려줘', '알려주세', '알려주세요', '설명해줘', '설명해주세요',
+        '나', '해', '예'}
 # 조사처럼 보이는 글자로 끝나지만 그 자체가 핵심어인 말 (기도 -> 기 로 쪼개지면 안 됨)
 KEEP = {'기도', '수도', '제도', '태도', '각도', '온도', '속도', '인도', '전도', '하나님',
         '칭의', '성화', '영화', '양자', '중생', '회개', '예정', '섭리'}
@@ -59,6 +67,40 @@ IMG_PATH_RE = re.compile(
     r'|\S*page_\d+_(?:picture|table|image)_\d+\.\w+'  # page_0263_table_04.jpg 류
     r'|\S+\.(?:jpe?g|png|gif|webp|bmp|svg)\b'      # 이미지 파일 경로
     r'|https?://\S+', re.I)
+
+
+# 이단·사이비 관련 자료 제외 규칙 (v13):
+# 개념 설명 질문("성육신은 무엇인가?")의 근거로 이단 비판·이단 교리
+# 문단이 올라오면 편협한 인상을 준다는 사용자 지적(2026-12-23) 대응.
+# 예장통합 총회 지정 이단·사이비 및 현대종교 기준에서 거론되는 단체·인물
+# 키워드로 거른다. 단, 질문 자체가 이단 관련이면(예: "신천지가 뭐야")
+# 제외하지 않는다.
+HERESY_NAMES = (
+    '다락방전도운동', '다락방', '류광수', '김기동', '베뢰아', '마귀론',
+    '신천지', '이만희', '통일교', '문선명', '여호와의증인', '여호와의 증인',
+    '몰몬', '후기성도', '안상홍', '하나님의교회', '정명석', '구원파',
+    '박옥수', '기쁜소식선교회', '이재록', '만민중앙', '김계화', '할렐루야기도원',
+    '지방교회', '워치만니', '안식교', '제칠일안식일', '크리스천사이언스',
+    '여호와새일교', '박태선', '전도관', '천부교', '승리제단', '조희성',
+)
+HERESY_GENERIC = ('이단', '사이비', '이단성', '이단시비', '이단논쟁')
+
+
+def is_heresy_related(title, preview):
+    """이단 비판·이단 교리 문단으로 보이면 True."""
+    text = (title or '') + ' ' + (preview or '')
+    if any(name in text for name in HERESY_NAMES):
+        return True
+    # 제목에 이단·사이비가 있으면 그 주제 자료로 본다.
+    if any(g in (title or '') for g in HERESY_GENERIC):
+        return True
+    # 본문에 이단 관련 표현이 반복되면 이단 논쟁 문단으로 본다.
+    return sum(text.count(g) for g in HERESY_GENERIC) >= 2
+
+
+def query_is_heresy_topic(q):
+    return any(name in q for name in HERESY_NAMES) or \
+        any(g in q for g in HERESY_GENERIC)
 
 
 def clean_preview(text):
@@ -170,11 +212,23 @@ def _qstem(w):
     return t
 
 
+# 질문 표현 접두어 (v13): '궁금해/궁금합니다', '알려줘/알려주세요',
+# '설명해줘', '뭐야/뭐지/뭐예요'처럼 어미가 바뀌는 질문 말을 통째로 제외해,
+# 같은 개념을 다르게 물어도 핵심어만 남아 같은 자료가 나오게 한다.
+QUESTION_PREFIXES = ('궁금', '알려', '설명해', '설명하', '뭐', '뭔',
+                     '무엇', '어떻게', '어째서', '왜', '대해', '대한',
+                     '가르쳐', '말해', '얘기해', '이야기해')
+
+
+def _is_question_word(t):
+    return t in STOP or any(t.startswith(p) for p in QUESTION_PREFIXES)
+
+
 def title_terms(q):
     seen, out = set(), []
     for w in TOK.findall(q):
         t = _qstem_raw(w.lower())
-        if t not in STOP and t not in seen:
+        if t not in INTENT_WORDS and not _is_question_word(t) and t not in seen:
             seen.add(t); out.append(t)
     return out
 
@@ -188,11 +242,46 @@ def _qstem_raw(w):
     return stem(w)
 
 
+def detect_intent(q):
+    """질문 의도 구분 (v13): 개념 설명 / 성경 본문 / 실천·적용 / 비교."""
+    text = q or ''
+    if any(k in text for k in ('차이', '다른 점', '비교', ' vs ', 'VS')):
+        return 'compare'
+    if any(k in text for k in ('어디에 나와', '어디서 나와', '몇 장', '몇 절',
+                                '성경 구절', '성경구절', '본문', '어느 책')):
+        return 'bible'
+    if any(k in text for k in ('어떻게 해야', '어떻게 살아', '실천', '적용',
+                                '해야 하나', '해야 해', '방법')):
+        return 'practice'
+    if any(k in text for k in ('뭐야', '뭐지', '뭔가', '무엇', '궁금', '설명',
+                                '뜻', '의미', '정의', '알려')):
+        return 'concept'
+    return 'general'
+
+
+# 의도를 나타내는 말 자체는 검색 핵심어에서 뺀다 (개념어만 남김).
+INTENT_WORDS = {'차이', '비교', '실천', '적용', '방법', '본문', '구절',
+                '그럼', '그러면', '예를', '예시', '자세히', '필요해',
+                '필요한', '필요', '더', '그게', '그것', '이게'}
+
+
+def is_followup(q, terms):
+    """직전 질문을 이어받는 후속 질문인지 (예: '그럼 왜 필요해?')."""
+    text = q or ''
+    if any(k in text for k in ('그럼', '그러면', '예를 들어', '예시',
+                                '더 자세히', '그게 왜', '왜 필요')):
+        return True
+    return not terms
+
+
 def query_terms(q):
     seen, out = set(), []
     for w in TOK.findall(q):
         t = _qstem(w.lower())
-        if t not in STOP and t not in seen:
+        if t in INTENT_WORDS or t.startswith(
+                ('실천', '적용', '나와', '나오', '들어줘', '해줘')):
+            continue
+        if not _is_question_word(t) and t not in seen:
             seen.add(t); out.append(t)
     return out
 
@@ -267,7 +356,7 @@ class Searcher:
         top = sorted(got.items(), key=lambda kv: kv[1])[:limit]
         return si, cnt, top
 
-    def _meta(self, si, rowid, score, terms=None):
+    def _meta(self, si, rowid, score, terms=None, allow_heresy=False):
         c = self._conn(si)
         m = c.execute('''SELECT d.title, m.preview, m.doc_id, m.chunk_index
                          FROM meta m
@@ -277,6 +366,8 @@ class Searcher:
             return None
         preview = clean_preview(m[1])
         if is_junk(preview, terms):
+            return None
+        if not allow_heresy and is_heresy_related(m[0], preview):
             return None
         # 인덱스에는 문단 앞부분(최대 300자)만 저장돼 있어 그대로는 잘려 보인다.
         # 같은 자료의 다음 문단 미리보기를 이어 붙여 '더 보기'로 펼칠 수 있게 한다.
@@ -338,7 +429,7 @@ class Searcher:
             item['truncated'] = True
         return item
 
-    def _run(self, terms, limit, tterms=None):
+    def _run(self, terms, limit, tterms=None, allow_heresy=False):
         parts = list(self._pool.map(
             self._shard_top,
             [(si, terms, tterms or terms, limit * 120)
@@ -348,7 +439,7 @@ class Searcher:
         total = sum(cnt for _, cnt, _ in parts)
         results, seen = [], set()
         for s, si, r in cand[:1500]:  # 메타 조회 상한 (필터로 빠지는 만큼 여유 확보)
-            item = self._meta(si, r, s, terms)
+            item = self._meta(si, r, s, terms, allow_heresy)
             if not item:
                 continue
             fingerprint = re.sub(r'\W+', '', item['preview'])[:80]
@@ -363,8 +454,16 @@ class Searcher:
             self._enrich(item)
         return results, total
 
-    def search(self, q, limit=5):
+    def search(self, q, limit=5, prev_terms=None):
         terms = query_terms(q)
+        # v13 후속 질문 맥락: '그럼 왜 필요해?'처럼 개념어가 없으면
+        # 직전 질문의 핵심 개념을 이어받아 검색한다.
+        if prev_terms and is_followup(q, terms):
+            merged = list(prev_terms)
+            for t in terms:
+                if t not in merged:
+                    merged.append(t)
+            terms = merged
         if not terms:
             return [], terms, 0
         key = (' '.join(terms), limit)
@@ -373,13 +472,30 @@ class Searcher:
             if hit is not None:
                 self._cache.move_to_end(key)
                 return hit[0], terms, hit[1]
-        results, total = self._run(terms, limit, title_terms(q))
-        if not results and len(terms) >= 3:
-            # 자연어 질문은 AND가 너무 엄격할 수 있어 긴 핵심어부터 줄여 재검색
+        allow_heresy = query_is_heresy_topic(q)
+        results, total = self._run(terms, limit, title_terms(q), allow_heresy)
+        if len(results) < limit and len(terms) >= 2:
+            # v13: 결과가 적으면(1건 등) 핵심어를 줄여 넓혀 채운다.
+            # 개념 설명 질문에서 근거가 1건만 나오던 문제 대응.
+            # 긴 핵심어(개념어일 가능성이 큼)부터 남긴다.
             longest = sorted(terms, key=len, reverse=True)
-            for n in (3, 2):
-                results, total = self._run(longest[:n], limit)
-                if results:
+            seen_titles = {re.sub(r'\W+', '', r['title'])[:28]
+                           for r in results}
+            for n in (2, 1):
+                if n >= len(terms):
+                    continue
+                more, more_total = self._run(
+                    longest[:n], limit, longest[:n], allow_heresy)
+                for item in more:
+                    title_key = re.sub(r'\W+', '', item['title'])[:28]
+                    if title_key in seen_titles:
+                        continue
+                    seen_titles.add(title_key)
+                    results.append(item)
+                    if len(results) >= limit:
+                        break
+                total = max(total, more_total)
+                if len(results) >= limit:
                     break
         with self._cache_lock:
             self._cache[key] = (results, total)

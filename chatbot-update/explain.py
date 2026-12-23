@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI 설명 답변 모듈 (v12, 표준 라이브러리만 사용).
+"""AI 설명 답변 모듈 (v13, 표준 라이브러리만 사용).
 
 검색된 자료 문단만 근거로 개념 설명을 만든다.
 - 실패해도 조용히 사라지지 않는다. 항상 status와 한국어 message를 돌려준다.
@@ -10,6 +10,7 @@
 """
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -32,7 +33,9 @@ SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규
 5. 자료끼리 견해가 다르면 한쪽으로 단정하지 말고, 자료마다 어떻게 말하는지 구분해 밝혀라.
 6. 한국어로, 성도가 이해하기 쉽게 쓰되 신학 용어는 자료의 표현을 그대로 쓰라.
 7. 자료 문장을 길게 그대로 베끼지 말고 요약하라. 직접 인용은 짧게만 하라.
-8. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라."""
+8. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라.
+9. 특정 단체·인물을 비판하는 자료만으로 개념 전체를 설명하지 마라. 개념의 정의와 핵심은 정통 신학 자료를 우선하고, 비판 자료는 그 비판 맥락을 밝혀 구분하라.
+10. 한쪽 견해만으로 단정하지 말고, 자료에 나타난 범위 안에서 균형 있게 설명하라. 자료가 한쪽으로 치우쳐 있으면 그 한계를 밝혀라."""
 
 
 class ExplainError(Exception):
@@ -67,7 +70,16 @@ def ai_status(cfg):
             'model': str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL)}
 
 
-def build_prompt(question, results):
+
+INTENT_GUIDE = {
+    'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 순서로 설명하라.',
+    'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 밝히고, 자료에 없는 구절은 지어내지 마라.',
+    'practice': '질문 의도는 실천·적용이다. 자료가 말하는 실천 방향을 항목으로 정리하되, 자료에 없는 조언을 새로 만들지 마라.',
+    'compare': '질문 의도는 비교다. 두 개념을 각각 정의한 뒤 공통점과 차이점을 구분해 설명하라.',
+    'general': '질문에 직접 답하는 순서로 설명하라.',
+}
+
+def build_prompt(question, results, intent="general", prev_question=""):
     passages = []
     total = 0
     for i, r in enumerate(results[:MAX_PASSAGES], 1):
@@ -81,17 +93,21 @@ def build_prompt(question, results):
         total += len(text)
     if not passages or total < MIN_TOTAL_CHARS:
         return None, []
-    lines = [f'[질문] {question}', '', '[자료]']
+    lines = []
+    if prev_question:
+        lines.append(f'[이전 질문] {prev_question}')
+    lines += [f'[질문] {question}', '', '[자료]']
     for i, title, text in passages:
         lines.append(f'[{i}] 출처: {title}')
         lines.append(text)
         lines.append('')
-    lines.append('[지시] 위 자료만 근거로, 규칙에 따라 한국어로 설명하라.')
+    lines.append('[지시] 위 자료만 근거로, 규칙에 따라 한국어로 설명하라. '
+                 + INTENT_GUIDE.get(intent, INTENT_GUIDE['general']))
     sources = [{'n': i, 'title': title} for i, title, _ in passages]
     return '\n'.join(lines), sources
 
 
-def _post_json(url, payload, headers, timeout=45):
+def _post_json(url, payload, headers, timeout=60):
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode('utf-8'),
         headers={'Content-Type': 'application/json', **headers}, method='POST')
@@ -126,6 +142,28 @@ def _raise_for_http(e, provider_name):
                        detail=f'HTTP {e.code} {detail}'.strip())
 
 
+def _conn_error_message(e):
+    """연결 실패 원인을 구분해 안내한다 (키·한도 오류와 구분)."""
+    reason = getattr(e, 'reason', e)
+    name = type(reason).__name__
+    text = str(reason)
+    if isinstance(e, TimeoutError) or 'timed out' in text.lower() \
+            or name in ('TimeoutError', 'timeout'):
+        return ('AI 응답이 너무 오래 걸려 시간 초과됐습니다. '
+                '잠시 뒤 다시 시도해 주세요.', f'시간 초과 ({name})')
+    if 'SSL' in name or 'certificate' in text.lower() or 'ssl' in text.lower():
+        return ('AI 서버와 보안 연결(SSL)에 실패했습니다. 백신·방화벽이 '
+                '연결을 막고 있지 않은지 확인해 주세요.',
+                f'SSL 오류 ({name}: {text[:120]})')
+    if 'getaddrinfo' in text or 'Name or service' in text \
+            or 'nodename' in text:
+        return ('AI 서버 주소를 찾지 못했습니다(DNS). 인터넷 연결을 '
+                '확인해 주세요.', f'DNS 오류 ({name}: {text[:120]})')
+    return ('AI 서버에 연결하지 못했습니다. 인터넷 연결과 백신·방화벽 '
+            '차단 여부를 확인해 주세요.',
+            f'연결 오류 ({name}: {text[:120]})')
+
+
 def call_gemini(cfg, prompt):
     key = _clean_secret(cfg.get('gemini_api_key'))
     if not key:
@@ -134,6 +172,8 @@ def call_gemini(cfg, prompt):
             status='disabled')
     model = str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL).strip()
     # AQ. 형식(새 인증 키)과 AIza 형식 모두 x-goog-api-key 헤더로 보낸다.
+    # 엔드포인트·모델명은 공식 문서 기준:
+    # generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
     models = [model]
     if model != FALLBACK_GEMINI_MODEL:
         models.append(FALLBACK_GEMINI_MODEL)
@@ -141,36 +181,47 @@ def call_gemini(cfg, prompt):
     for m in models:
         url = (f'https://generativelanguage.googleapis.com/v1beta/models/'
                f'{m}:generateContent')
-        try:
-            data = _post_json(url, {
-                'systemInstruction': {'parts': [{'text': SYSTEM_PROMPT}]},
-                'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
-                'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 1200},
-            }, {'x-goog-api-key': key})
-        except urllib.error.HTTPError as e:
-            if e.code in (404, 429) or e.code >= 500:
-                try:
-                    _raise_for_http(e, 'Gemini')
-                except ExplainError as err:
-                    last_error = err
-                _log(f'모델 {m} 호출 실패({last_error.detail}), '
-                     f'{"예비 모델로 재시도" if m != models[-1] else "종료"}')
-                continue
-            _raise_for_http(e, 'Gemini')
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        # v13: 연결 실패·시간 초과·서버 오류는 같은 모델로 한 번 더
+        # 시도하고, 그래도 안 되면 예비 모델로 넘어간다. 예전에는 연결
+        # 실패 즉시 종료해 예비 모델을 쓰지 못했다.
+        for attempt in (1, 2):
+            try:
+                data = _post_json(url, {
+                    'systemInstruction': {'parts': [{'text': SYSTEM_PROMPT}]},
+                    'contents': [{'role': 'user',
+                                  'parts': [{'text': prompt}]}],
+                    'generationConfig': {'temperature': 0.2,
+                                         'maxOutputTokens': 1200},
+                }, {'x-goog-api-key': key,
+                    'User-Agent': 'chungmu-chatbot/13'})
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 429) or e.code >= 500:
+                    try:
+                        _raise_for_http(e, 'Gemini')
+                    except ExplainError as err:
+                        last_error = err
+                    _log(f'모델 {m} 호출 실패({last_error.detail}), '
+                         f'{"예비 모델로 재시도" if m != models[-1] else "종료"}')
+                    break
+                _raise_for_http(e, 'Gemini')
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                message, detail = _conn_error_message(e)
+                last_error = ExplainError(message, detail=detail)
+                _log(f'모델 {m} 연결 실패 {attempt}차({detail})')
+                if attempt == 1:
+                    time.sleep(2)
+                    continue
+                break
+            candidates = data.get('candidates') or []
+            parts = (candidates[0].get('content', {}).get('parts', [])
+                     if candidates else [])
+            text = ''.join(p.get('text', '') for p in parts).strip()
+            if text:
+                return text
+            finish = candidates[0].get('finishReason', '') if candidates else ''
             raise ExplainError(
-                'AI 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.',
-                detail=type(e).__name__)
-        candidates = data.get('candidates') or []
-        parts = (candidates[0].get('content', {}).get('parts', [])
-                 if candidates else [])
-        text = ''.join(p.get('text', '') for p in parts).strip()
-        if text:
-            return text
-        finish = candidates[0].get('finishReason', '') if candidates else ''
-        raise ExplainError(
-            'AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.',
-            detail=f'finishReason={finish}' if finish else '빈 응답')
+                'AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.',
+                detail=f'finishReason={finish}' if finish else '빈 응답')
     if last_error:
         raise last_error
     raise ExplainError('AI 호출에 실패했습니다.')
@@ -204,7 +255,7 @@ def call_workers(cfg, prompt):
     return text
 
 
-def explain(cfg, question, results):
+def explain(cfg, question, results, intent="general", prev_question=""):
     """항상 dict를 돌려준다. 실패 사유는 message에 한국어로 담긴다."""
     provider = str(cfg.get('ai_provider') or '').strip().lower()
     if not provider and _clean_secret(cfg.get('gemini_api_key')):
@@ -215,7 +266,7 @@ def explain(cfg, question, results):
         _log(msg)
         return {'status': 'disabled', 'text': '', 'message': msg,
                 'sources': [], 'provider': provider}
-    prompt, sources = build_prompt(question, results)
+    prompt, sources = build_prompt(question, results, intent, prev_question)
     if prompt is None:
         _log('근거 문단이 부족해 AI를 부르지 않았습니다.')
         return {'status': 'not_found', 'text': NOT_FOUND,
