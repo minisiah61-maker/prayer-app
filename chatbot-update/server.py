@@ -11,6 +11,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from search_core import Searcher  # noqa: E402
+try:
+    from explain import explain  # noqa: E402
+except ImportError:  # explain.py가 아직 없으면 검색만 동작
+    def explain(cfg, q, results):
+        return None
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(BASE, 'config.json'), encoding='utf-8') as fh:
@@ -28,7 +33,7 @@ SEARCHER = Searcher(INDEX_DIR)
 
 PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>충무교회 챗봇 (테스트 v10)</title>
+<title>충무교회 챗봇 (테스트 v11)</title>
 <style>
 :root{--ink:#243447;--muted:#6b7a8d;--teal:#1f7a72;--teal-d:#155e57;--bg:#f3f6f5;--card:#fff;--line:#dde6e3;--gold:#c9a45c}
 *{box-sizing:border-box}body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:var(--bg);color:var(--ink);margin:0;line-height:1.65}
@@ -78,6 +83,9 @@ mark{background:#fff1b8;padding:0 2px;border-radius:3px}
 ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 .keyinfo{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .keyinfo span{background:#eef4f2;border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-weight:700;color:var(--teal-d)}
+.explain{background:#fff;border:2px solid var(--teal);border-radius:16px;padding:18px;margin:14px 0;box-shadow:0 3px 12px rgba(36,52,71,.08)}
+.explain h3{margin:0 0 10px;color:var(--teal-d);font-size:17px}
+.explain .body{white-space:pre-line}
 .notice{background:#fdf6e7;border:1px solid #ecd9a8;border-radius:14px;padding:16px 18px;margin:14px 0}
 .loading{text-align:center;color:var(--muted);padding:22px}
 .spinner{width:34px;height:34px;border:4px solid var(--line);border-top-color:var(--teal);border-radius:50%;margin:0 auto 10px;animation:spin .8s linear infinite}
@@ -85,7 +93,7 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 @media(max-width:560px){header h1{font-size:25px}.row{flex-direction:column}#pin,#q,.go{width:100%}}
 </style></head><body><div class="wrap">
-<header><div class="church">CHUNGMU CHURCH · 테스트 v10</div><h1>충무교회 챗봇</h1>
+<header><div class="church">CHUNGMU CHURCH · 테스트 v11</div><h1>충무교회 챗봇</h1>
 <p>복음으로 사람을 살리고 키우고 고치는 생명공동체</p>
 <div class="flow"><span class="step">질문하기</span><span class="arrow">→</span><span class="step">자료에서 찾기</span><span class="arrow">→</span><span class="step">출처와 함께 확인</span></div></header>
 <h2>자주 묻는 질문</h2><p class="sub">질문을 한 번 누르면 답이 펼쳐지고, 다시 누르면 접힙니다.</p><div id="faq"></div>
@@ -95,7 +103,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 <input id="q" placeholder="궁금한 내용을 입력하세요 (예: 성육신)">
 <button class="go" onclick="go()">검색</button></div></div>
 <div id="out"></div>
-<footer>충무교회 챗봇 테스트 v10 · 답변은 교회 자료를 근거로 합니다</footer>
+<footer>충무교회 챗봇 테스트 v11 · 답변은 교회 자료를 근거로 합니다</footer>
 </div>
 <script>
 function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
@@ -139,7 +147,10 @@ body:JSON.stringify({q:document.getElementById('q').value,pin:document.getElemen
 .then(async r=>{const d=await r.json();
 if(!r.ok){out.innerHTML='<div class="notice">'+esc(d.error)+'</div>';return;}
 if(!d.results.length){out.innerHTML='<div class="notice">자료에서 확인되지 않습니다. 다른 표현으로 다시 검색해 보세요.</div>';return;}
-out.innerHTML='<p class="sub">자료 '+d.results.length+'건 · 핵심어: '+esc((d.terms||[]).join(', '))+'</p>'+
+var ex='';
+if(d.explanation){ex='<div class="explain"><h3>자료를 근거로 한 설명</h3><div class="body">'+esc(d.explanation.text)+'</div>'+
+(d.explanation.sources&&d.explanation.sources.length?'<div class="keyinfo">'+d.explanation.sources.map(function(s){return '<span>['+s.n+'] '+esc(s.title)+'</span>';}).join('')+'</div>':'')+'</div>';}
+out.innerHTML=ex+'<p class="sub">근거 자료 '+d.results.length+'건 · 핵심어: '+esc((d.terms||[]).join(', '))+'</p>'+
 d.results.map((x,i)=>{var c=srcColor(x.title);
 var more=(x.more&&x.more.length)?x.more:[];
 var tail=(x.truncated&&!/[.!?…。」”]$/.test(x.preview))?' …':'';
@@ -202,7 +213,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(500, json.dumps(
                 {'error': f'검색 오류: {e} (인덱스 파일 위치를 확인하세요)'}, ensure_ascii=False))
+        explanation = explain(CFG, q, results) if results else None
         self._send(200, json.dumps({'results': results, 'terms': terms,
+                                    'explanation': explanation,
                                     'ms': round((time.time() - t) * 1000)}, ensure_ascii=False))
 
     def log_message(self, fmt, *args):

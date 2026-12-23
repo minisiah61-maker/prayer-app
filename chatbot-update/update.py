@@ -27,7 +27,7 @@ EXE = os.path.join(BASE, "cloudflared.exe")
 DOWNLOAD_URL = ("https://github.com/cloudflare/cloudflared/releases/"
                 "latest/download/cloudflared-windows-amd64.exe")
 MIN_EXE_SIZE = 5 * 1024 * 1024
-FILES = ["server.py", "search_core.py", "update.py",
+FILES = ["server.py", "search_core.py", "update.py", "explain.py",
          "테스트_공유_시작.bat", "테스트_공유_종료.bat"]
 
 
