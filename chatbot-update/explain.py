@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI 설명 답변 모듈 (v13, 표준 라이브러리만 사용).
+"""AI 설명 답변 모듈 (v14, 표준 라이브러리만 사용).
 
 검색된 자료 문단만 근거로 개념 설명을 만든다.
 - 실패해도 조용히 사라지지 않는다. 항상 status와 한국어 message를 돌려준다.
@@ -19,7 +19,13 @@ MAX_PASSAGES = 5
 MAX_PASSAGE_CHARS = 900
 MIN_TOTAL_CHARS = 200
 DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
-FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite'
+# 503(과부하) 시 바꿔 쓸 무료 티어 모델 (공식 문서 2026-12-23 확인)
+GEMINI_FALLBACK_MODELS = ['gemini-3.6-flash',
+                          'gemini-3.5-flash-lite',
+                          'gemini-3.1-flash-lite']
+FALLBACK_GEMINI_MODEL = GEMINI_FALLBACK_MODELS[1]
+# 재시도를 포함해 사용자가 기다리는 전체 시간 상한(초)
+GEMINI_TOTAL_TIMEOUT = 100
 
 SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규칙을 반드시 지켜라.
 
@@ -124,8 +130,14 @@ def _http_error_message(code, provider_name):
                 f'config.json의 키를 확인해 주세요. ({provider_name} 오류 {code})')
     if code == 404:
         return f'AI 모델을 찾을 수 없습니다. ({provider_name} 오류 404)'
+    if code == 503:
+        return (f'AI 서버가 붐비고 있습니다(모델 과부하). 다른 모델로도 '
+                f'시도했지만 지금은 응답하지 않습니다. 잠시 뒤 다시 '
+                f'검색해 주세요. 아래 근거 자료는 그대로 보실 수 있습니다. '
+                f'({provider_name} 오류 503)')
     if code >= 500:
-        return f'AI 서버 오류입니다. 잠시 뒤 다시 시도해 주세요. ({provider_name} 오류 {code})'
+        return (f'AI 서버 오류입니다. 다른 모델로도 시도했지만 실패했습니다. '
+                f'잠시 뒤 다시 시도해 주세요. ({provider_name} 오류 {code})')
     return f'AI 호출에 실패했습니다. ({provider_name} 오류 {code})'
 
 
@@ -164,6 +176,15 @@ def _conn_error_message(e):
             f'연결 오류 ({name}: {text[:120]})')
 
 
+
+def _retry_after_seconds(e):
+    """서버가 Retry-After를 알려주면 그만큼 기다린다 (없으면 0)."""
+    try:
+        value = e.headers.get('Retry-After') if e.headers else None
+        return max(0, int(float(value))) if value else 0
+    except Exception:
+        return 0
+
 def call_gemini(cfg, prompt):
     key = _clean_secret(cfg.get('gemini_api_key'))
     if not key:
@@ -172,56 +193,82 @@ def call_gemini(cfg, prompt):
             status='disabled')
     model = str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL).strip()
     # AQ. 형식(새 인증 키)과 AIza 형식 모두 x-goog-api-key 헤더로 보낸다.
-    # 엔드포인트·모델명은 공식 문서 기준:
+    # 엔드포인트·모델명은 공식 문서 기준(2026-12-23 확인):
     # generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
-    models = [model]
-    if model != FALLBACK_GEMINI_MODEL:
-        models.append(FALLBACK_GEMINI_MODEL)
+    # 503(모델 과부하)이면 다른 무료 모델로 바꿔가며 재시도한다.
+    # 무료 티어 모델: 3.8 Flash / 3.6 Flash / 3.5 Flash-Lite / 3.1 Flash-Lite
+    models = []
+    for m in [model] + GEMINI_FALLBACK_MODELS:
+        if m and m not in models:
+            models.append(m)
+    # 시도 순서: 각 모델 한 번씩, 전부 붐비면 가벼운 모델로 한 번 더.
+    attempts = models + [m for m in GEMINI_FALLBACK_MODELS[-2:]
+                         if m in models]
+    waits = [2, 3, 5, 8, 8]  # 시도 사이 대기(초)
+    deadline = time.monotonic() + GEMINI_TOTAL_TIMEOUT
     last_error = None
-    for m in models:
+    for i, m in enumerate(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 3:
+            _log('AI 재시도 전체 시간 상한에 도달해 중단합니다.')
+            break
         url = (f'https://generativelanguage.googleapis.com/v1beta/models/'
                f'{m}:generateContent')
-        # v13: 연결 실패·시간 초과·서버 오류는 같은 모델로 한 번 더
-        # 시도하고, 그래도 안 되면 예비 모델로 넘어간다. 예전에는 연결
-        # 실패 즉시 종료해 예비 모델을 쓰지 못했다.
-        for attempt in (1, 2):
-            try:
-                data = _post_json(url, {
-                    'systemInstruction': {'parts': [{'text': SYSTEM_PROMPT}]},
-                    'contents': [{'role': 'user',
-                                  'parts': [{'text': prompt}]}],
-                    'generationConfig': {'temperature': 0.2,
-                                         'maxOutputTokens': 1200},
-                }, {'x-goog-api-key': key,
-                    'User-Agent': 'chungmu-chatbot/13'})
-            except urllib.error.HTTPError as e:
-                if e.code in (404, 429) or e.code >= 500:
-                    try:
-                        _raise_for_http(e, 'Gemini')
-                    except ExplainError as err:
-                        last_error = err
-                    _log(f'모델 {m} 호출 실패({last_error.detail}), '
-                         f'{"예비 모델로 재시도" if m != models[-1] else "종료"}')
-                    break
-                _raise_for_http(e, 'Gemini')
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                message, detail = _conn_error_message(e)
-                last_error = ExplainError(message, detail=detail)
-                _log(f'모델 {m} 연결 실패 {attempt}차({detail})')
-                if attempt == 1:
-                    time.sleep(2)
+        try:
+            data = _post_json(url, {
+                'systemInstruction': {'parts': [{'text': SYSTEM_PROMPT}]},
+                'contents': [{'role': 'user',
+                              'parts': [{'text': prompt}]}],
+                'generationConfig': {'temperature': 0.2,
+                                     'maxOutputTokens': 1200},
+            }, {'x-goog-api-key': key,
+                'User-Agent': 'chungmu-chatbot/14'},
+                timeout=max(5, min(35, int(remaining))))
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 429, 500, 502, 503, 504):
+                try:
+                    _raise_for_http(e, 'Gemini')
+                except ExplainError as err:
+                    last_error = err
+                _log(f'모델 {m} 호출 실패({last_error.detail}) '
+                     f'{i + 1}/{len(attempts)}차')
+                if i + 1 < len(attempts):
+                    wait = waits[min(i, len(waits) - 1)]
+                    if e.code == 404:
+                        wait = 0  # 모델 없음은 기다릴 필요 없이 다음 모델로
+                    retry_after = _retry_after_seconds(e)
+                    if retry_after:
+                        wait = max(wait, min(retry_after, 15))
+                    if wait:
+                        time.sleep(min(wait, max(0, deadline
+                                                 - time.monotonic() - 3)))
                     continue
                 break
-            candidates = data.get('candidates') or []
-            parts = (candidates[0].get('content', {}).get('parts', [])
-                     if candidates else [])
-            text = ''.join(p.get('text', '') for p in parts).strip()
-            if text:
-                return text
-            finish = candidates[0].get('finishReason', '') if candidates else ''
-            raise ExplainError(
-                'AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.',
-                detail=f'finishReason={finish}' if finish else '빈 응답')
+            _raise_for_http(e, 'Gemini')
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            message, detail = _conn_error_message(e)
+            last_error = ExplainError(message, detail=detail)
+            _log(f'모델 {m} 연결 실패 {i + 1}/{len(attempts)}차({detail})')
+            if i + 1 < len(attempts):
+                time.sleep(min(waits[min(i, len(waits) - 1)],
+                               max(0, deadline - time.monotonic() - 3)))
+                continue
+            break
+        candidates = data.get('candidates') or []
+        parts = (candidates[0].get('content', {}).get('parts', [])
+                 if candidates else [])
+        text = ''.join(p.get('text', '') for p in parts).strip()
+        if text:
+            if i:
+                _log(f'모델 {m}로 설명 생성 성공 ({i + 1}차 시도)')
+            return text
+        finish = candidates[0].get('finishReason', '') if candidates else ''
+        last_error = ExplainError(
+            'AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.',
+            detail=f'finishReason={finish}' if finish else '빈 응답')
+        _log(f'모델 {m} 빈 응답 {i + 1}/{len(attempts)}차')
+        if i + 1 >= len(attempts):
+            break
     if last_error:
         raise last_error
     raise ExplainError('AI 호출에 실패했습니다.')
