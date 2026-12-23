@@ -32,7 +32,8 @@ FILES = ["server.py", "search_core.py", "update.py",
 
 
 def fetch(name):
-    req = urllib.request.Request(RAW + urllib.parse.quote(name), headers={"User-Agent": "chungmu-chatbot-updater"})
+    url = RAW + urllib.parse.quote(name) + "?t=" + str(int(time.time()))  # 캐시 우회
+    req = urllib.request.Request(url, headers={"User-Agent": "chungmu-chatbot-updater"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read()
 
