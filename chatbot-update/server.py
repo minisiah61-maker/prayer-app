@@ -13,13 +13,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from search_core import Searcher, detect_intent  # noqa: E402
 import urllib.error, urllib.request  # noqa: E402
 
-# --- AI 설명 기능 내장 (v14) ---
+# --- AI 설명 기능 내장 (v15) ---
 # 구버전 업데이트 프로그램은 explain.py를 받아오지 않으므로, 설명 코드를
 # server.py 안에 넣어 업데이트 한 번으로 반드시 동작하게 한다.
 # explain.py 파일도 같은 내용으로 함께 배포한다.
 NOT_FOUND = '자료에서 확인되지 않습니다.'
-MAX_PASSAGES = 5
-MAX_PASSAGE_CHARS = 900
+MAX_PASSAGES = 8
+MAX_PASSAGE_CHARS = 1300
 MIN_TOTAL_CHARS = 200
 DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
 # 503(과부하) 시 바꿔 쓸 무료 티어 모델 (공식 문서 2026-12-23 확인)
@@ -34,17 +34,22 @@ SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규
 
 1. 오직 [자료]에 주어진 문단만 근거로 답하라. 자료에 없는 내용은 네 지식으로 보충하지 마라.
 2. 자료만으로 질문에 답할 수 없으면 다른 말 없이 정확히 이렇게만 답하라: 자료에서 확인되지 않습니다.
-3. 답변 구조는 다음 순서를 기본으로 하라. 해당 내용이 자료에 없으면 그 항목은 생략하라.
-   - 개념 정의: 질문한 개념이 무엇인지 한두 문장으로
-   - 성경 근거: 자료에 나온 성경 구절과 그 의미
-   - 핵심 내용: 자료가 말하는 핵심을 2~4개 항목으로
-4. 각 문단이나 항목 끝에 근거 자료 번호를 [1], [2]처럼 표시하라.
-5. 자료끼리 견해가 다르면 한쪽으로 단정하지 말고, 자료마다 어떻게 말하는지 구분해 밝혀라.
-6. 한국어로, 성도가 이해하기 쉽게 쓰되 신학 용어는 자료의 표현을 그대로 쓰라.
-7. 자료 문장을 길게 그대로 베끼지 말고 요약하라. 직접 인용은 짧게만 하라.
-8. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라.
-9. 특정 단체·인물을 비판하는 자료만으로 개념 전체를 설명하지 마라. 개념의 정의와 핵심은 정통 신학 자료를 우선하고, 비판 자료는 그 비판 맥락을 밝혀 구분하라.
-10. 한쪽 견해만으로 단정하지 말고, 자료에 나타난 범위 안에서 균형 있게 설명하라. 자료가 한쪽으로 치우쳐 있으면 그 한계를 밝혀라."""
+3. 설명은 충분히 자세하게 하라. 전체 길이는 1,200~2,000자 정도를 목표로 하되, 자료가 부족하면 억지로 늘리지 말고 자료 범위 안에서만 쓰라. 같은 말을 반복해 길이를 채우지 마라.
+4. 답변 구조는 다음 순서를 기본으로 하라. 해당 내용이 자료에 없으면 그 항목은 통째로 생략하라. 특히 '흔한 오해와 구분점'은 자료에 오해·혼동·구분이 명시된 경우에만 쓰라.
+   ■ 개념 정의: 질문한 개념이 무엇인지 3~4문장으로 풀어 설명
+   ■ 성경 근거: 자료에 나온 성경 구절을 각각 밝히고, 그 구절이 무엇을 말하는지 자료의 설명대로 정리
+   ■ 핵심 내용: 자료가 말하는 핵심을 4~6개 항목으로, 항목마다 소제목과 2~3문장 설명
+   ■ 왜 중요한가: 자료가 말하는 이 개념의 의미와 중요성
+   ■ 흔한 오해와 구분점: 자료에 명시된 오해나 비슷한 개념과의 구분
+   ■ 정리: 전체를 한두 문장으로 요약
+5. 각 소제목은 '■ 소제목' 형식으로 한 줄에 쓰고, 핵심 내용 항목은 '- 소제목: 설명' 형식으로 쓰라. 강조할 핵심어는 **핵심어**처럼 표시하라.
+6. 각 문단이나 항목 끝에 근거 자료 번호를 [1], [2]처럼 표시하라. 여러 자료가 근거이면 [1][3]처럼 함께 표시하라.
+7. 자료끼리 견해가 다르면 한쪽으로 단정하지 말고, 자료마다 어떻게 말하는지 구분해 밝혀라.
+8. 한국어로, 성도가 이해하기 쉽게 쓰되 신학 용어는 자료의 표현을 그대로 쓰라. 어려운 용어가 나오면 자료 범위 안에서 풀어 설명하라.
+9. 자료 문장을 길게 그대로 베끼지 말고 요약하라. 직접 인용은 짧게만 하라.
+10. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라.
+11. 특정 단체·인물을 비판하는 자료만으로 개념 전체를 설명하지 마라. 개념의 정의와 핵심은 정통 신학 자료를 우선하고, 비판 자료는 그 비판 맥락을 밝혀 구분하라.
+12. 한쪽 견해만으로 단정하지 말고, 자료에 나타난 범위 안에서 균형 있게 설명하라. 자료가 한쪽으로 치우쳐 있으면 그 한계를 밝혀라."""
 
 
 class ExplainError(Exception):
@@ -81,11 +86,11 @@ def ai_status(cfg):
 
 
 INTENT_GUIDE = {
-    'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 순서로 설명하라.',
-    'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 밝히고, 자료에 없는 구절은 지어내지 마라.',
-    'practice': '질문 의도는 실천·적용이다. 자료가 말하는 실천 방향을 항목으로 정리하되, 자료에 없는 조언을 새로 만들지 마라.',
-    'compare': '질문 의도는 비교다. 두 개념을 각각 정의한 뒤 공통점과 차이점을 구분해 설명하라.',
-    'general': '질문에 직접 답하는 순서로 설명하라.',
+    'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 -> 왜 중요한가 -> 흔한 오해와 구분점 -> 정리 순서로, 자료에 있는 항목만 골라 자세히 설명하라.',
+    'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 자세히 밝히고, 자료에 없는 구절은 지어내지 마라. 이어서 그 본문이 말하는 핵심 내용을 항목으로 정리하라.',
+    'practice': '질문 의도는 실천·적용이다. 먼저 개념의 뜻을 짧게 밝히고, 자료가 말하는 실천 방향을 항목마다 자세히 정리하되, 자료에 없는 조언을 새로 만들지 마라.',
+    'compare': '질문 의도는 비교다. 두 개념을 각각 정의한 뒤 공통점과 차이점을 항목으로 구분해 자세히 설명하라.',
+    'general': '질문에 직접 답하는 순서로, 소제목을 나눠 자세히 설명하라.',
 }
 
 def build_prompt(question, results, intent="general", prev_question=""):
@@ -93,7 +98,7 @@ def build_prompt(question, results, intent="general", prev_question=""):
     total = 0
     for i, r in enumerate(results[:MAX_PASSAGES], 1):
         text = (r.get('preview') or '').strip()
-        for extra in (r.get('more') or [])[:1]:
+        for extra in (r.get('more') or [])[:2]:
             text = (text + ' ' + extra.strip()).strip()
         text = text[:MAX_PASSAGE_CHARS]
         if len(text) < 50:
@@ -223,9 +228,9 @@ def call_gemini(cfg, prompt):
                 'contents': [{'role': 'user',
                               'parts': [{'text': prompt}]}],
                 'generationConfig': {'temperature': 0.2,
-                                     'maxOutputTokens': 1200},
+                                     'maxOutputTokens': 2400},
             }, {'x-goog-api-key': key,
-                'User-Agent': 'chungmu-chatbot/14'},
+                'User-Agent': 'chungmu-chatbot/15'},
                 timeout=max(5, min(35, int(remaining))))
         except urllib.error.HTTPError as e:
             if e.code in (404, 429, 500, 502, 503, 504):
@@ -291,7 +296,7 @@ def call_workers(cfg, prompt):
         data = _post_json(url, {
             'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
                          {'role': 'user', 'content': prompt}],
-            'temperature': 0.2, 'max_tokens': 1200,
+            'temperature': 0.2, 'max_tokens': 2400,
         }, {'Authorization': f'Bearer {token}'})
     except urllib.error.HTTPError as e:
         _raise_for_http(e, 'Workers AI')
@@ -355,7 +360,7 @@ SEARCHER = Searcher(INDEX_DIR)
 
 PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>충무교회 챗봇 (테스트 v14)</title>
+<title>충무교회 챗봇 (테스트 v15)</title>
 <style>
 :root{--ink:#243447;--muted:#6b7a8d;--teal:#1f7a72;--teal-d:#155e57;--bg:#f3f6f5;--card:#fff;--line:#dde6e3;--gold:#c9a45c}
 *{box-sizing:border-box}body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:var(--bg);color:var(--ink);margin:0;line-height:1.65}
@@ -407,7 +412,11 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 .keyinfo span{background:#eef4f2;border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-weight:700;color:var(--teal-d)}
 .explain{background:#fff;border:2px solid var(--teal);border-radius:16px;padding:18px;margin:14px 0;box-shadow:0 3px 12px rgba(36,52,71,.08)}
 .explain h3{margin:0 0 10px;color:var(--teal-d);font-size:17px}
-.explain .body{white-space:pre-line}
+.explain .body{white-space:pre-line;line-height:1.78;font-size:16px}
+.explain .body h4{margin:18px 0 6px;color:var(--teal-d);font-size:16.5px;border-left:5px solid var(--gold);padding-left:9px;line-height:1.4}
+.explain .body h4:first-child{margin-top:2px}
+.explain .body strong{color:var(--teal-d)}
+.explain .src-ref{display:inline-block;background:#eef4f2;color:var(--teal-d);border:1px solid var(--line);border-radius:999px;padding:0 7px;margin:0 1px;font-size:12.5px;font-weight:700;vertical-align:1px}
 .notice{background:#fdf6e7;border:1px solid #ecd9a8;border-radius:14px;padding:16px 18px;margin:14px 0}
 .loading{text-align:center;color:var(--muted);padding:22px}
 .spinner{width:34px;height:34px;border:4px solid var(--line);border-top-color:var(--teal);border-radius:50%;margin:0 auto 10px;animation:spin .8s linear infinite}
@@ -415,7 +424,7 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 @media(max-width:560px){header h1{font-size:25px}.row{flex-direction:column}#pin,#q,.go{width:100%}}
 </style></head><body><div class="wrap">
-<header><div class="church">CHUNGMU CHURCH · 테스트 v14</div><h1>충무교회 챗봇</h1>
+<header><div class="church">CHUNGMU CHURCH · 테스트 v15</div><h1>충무교회 챗봇</h1>
 <p>복음으로 사람을 살리고 키우고 고치는 생명공동체</p>
 <div class="flow"><span class="step">질문하기</span><span class="arrow">→</span><span class="step">자료에서 찾기</span><span class="arrow">→</span><span class="step">출처와 함께 확인</span></div></header>
 <h2>자주 묻는 질문</h2><p class="sub">질문을 한 번 누르면 답이 펼쳐지고, 다시 누르면 접힙니다.</p><div id="faq"></div>
@@ -425,7 +434,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 <input id="q" placeholder="궁금한 내용을 입력하세요 (예: 성육신)">
 <button class="go" onclick="go()">검색</button></div></div>
 <div id="out"></div>
-<footer>충무교회 챗봇 테스트 v14 · 답변은 교회 자료를 근거로 합니다</footer>
+<footer>충무교회 챗봇 테스트 v15 · 답변은 교회 자료를 근거로 합니다</footer>
 </div>
 <script>
 function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
@@ -442,6 +451,19 @@ html=html.replace(/([가-힣]{1,4}\s?\d{1,3}:\d{1,3}(?:[-~]\d{1,3})?)/g,'<span c
 html=html.replace(/“([^”]{20,})”/g,'<div class="quote">“$1”</div>');
 // 번호 목록 구조 (1) ... 2) ...) 줄바꿈으로 보이게
 html=html.replace(/\s(\d{1,2}[).])\s/g,'<br><b>$1</b> ');
+return html;}
+function renderExplain(text,terms){
+var html=highlight(esc(text),terms);
+// 소제목 (■ 개념 정의) 을 제목으로
+html=html.replace(/^■\s*(.+)$/gm,'<h4>$1</h4>');
+// **핵심어** 강조
+html=html.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+// 출처 번호 [1] 칩
+html=html.replace(/\[(\d{1,2})\]/g,'<span class="src-ref">[$1]</span>');
+// 성경 구절 참조 강조
+html=html.replace(/([가-힣]{1,4}\s?\d{1,3}:\d{1,3}(?:[-~]\d{1,3})?)/g,'<span class="ref">$1</span>');
+// 항목 시작의 '- ' 를 가운뎃점으로
+html=html.replace(/^-\s+/gm,'· ');
 return html;}
 function keyInfo(answer){
 var found=[],re=/(오전\s?\d{1,2}:\d{2}|오후\s?\d{1,2}:\d{2}|\d{2,3}-\d{3,4}-\d{4}|\d+층\s?[가-힣]+|매주일[^,.]*|매월[^,.]*)/g,m;
@@ -472,7 +494,7 @@ if(!r.ok){out.innerHTML='<div class="notice">'+esc(d.error)+'</div>';return;}
 lastQ=document.getElementById('q').value;lastTerms=d.terms||[];
 if(!d.results.length){out.innerHTML='<div class="notice">자료에서 확인되지 않습니다. 다른 표현으로 다시 검색해 보세요.</div>';return;}
 var ex='';
-if(d.explanation&&d.explanation.text){ex='<div class="explain"><h3>자료를 근거로 한 설명</h3><div class="body">'+esc(d.explanation.text)+'</div>'+
+if(d.explanation&&d.explanation.text){ex='<div class="explain"><h3>자료를 근거로 한 설명</h3><div class="body">'+renderExplain(d.explanation.text,d.terms)+'</div>'+
 (d.explanation.sources&&d.explanation.sources.length?'<div class="keyinfo">'+d.explanation.sources.map(function(s){return '<span>['+s.n+'] '+esc(s.title)+'</span>';}).join('')+'</div>':'')+'</div>';}
 else if(d.explanation&&d.explanation.message){ex='<div class="notice"><b>설명 안내:</b> '+esc(d.explanation.message)+'</div>';}
 out.innerHTML=ex+'<p class="sub">근거 자료 '+d.results.length+'건 · 핵심어: '+esc((d.terms||[]).join(', '))+'</p>'+
@@ -538,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
         prev_terms = [str(x)[:30] for x in (body.get('prev_terms') or [])
                       if isinstance(x, str)][:5]
         try:
-            results, terms, _total = SEARCHER.search(q, prev_terms=prev_terms)
+            results, terms, _total = SEARCHER.search(q, limit=8, prev_terms=prev_terms)
         except Exception as e:
             return self._send(500, json.dumps(
                 {'error': f'검색 오류: {e} (인덱스 파일 위치를 확인하세요)'}, ensure_ascii=False))
