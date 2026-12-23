@@ -158,6 +158,8 @@ def is_junk(preview, terms=None):
         return True
     if preview.count('.....') >= 2:  # 목차
         return True
+    if re.search(r'-{10,}', preview):  # 구분선만 있는 청크
+        return True
     if len(re.findall(r'\d+-\d+', preview)) >= 4 and hangul < 80:  # 색인(쪽수 나열)
         return True
     # 각주·참고문헌 문단: 번호 각주로 시작하거나 서지 표기가 여럿
@@ -242,16 +244,89 @@ def _qstem_raw(w):
     return stem(w)
 
 
+# 실천·생활 질문 주제 매핑 (v16):
+# "시험기간에 교회 나가야해요?"처럼 상황 표현으로 묻는 질문은 개념어가
+# 없어서 엉뚱한 자료가 올라오고 설명이 거부됐다(2026-12-23 캡처).
+# 상황 표현을 관련 개념어로 바꿔 검색한다. (상황 표현, 개념어 목록)
+PRACTICE_TOPICS = (
+    (('시험', '수능', '입시', '공부', '학원', '과외'),
+     ('주일성수', '안식일', '예배', '우선순위')),
+    (('주일', '일요일', '안식일'),
+     ('주일성수', '안식일', '주일', '예배')),
+    (('알바', '아르바이트', '근무', '출근', '야근'),
+     ('주일성수', '안식일', '노동', '직장')),
+    (('술', '음주', '맥주', '소주', '와인', '회식'),
+     ('음주', '술', '취함')),
+    (('담배', '흡연'),
+     ('흡연', '담배')),
+    (('게임', '스마트폰', '핸드폰', '유튜브', '인터넷', '중독'),
+     ('중독', '절제', '게임')),
+    (('연애', '이성교제', '데이트', '결혼', '혼전'),
+     ('연애', '결혼', '순결', '이성교제')),
+    (('직장', '회사', '상사', '취업', '이직'),
+     ('직장', '소명', '노동')),
+    (('학교', '친구', '왕따', '학폭'),
+     ('학교', '친구', '전도')),
+    (('돈', '헌금', '십일조', '재정', '부자', '재물', '빚', '대출'),
+     ('헌금', '십일조', '재물', '청지기')),
+    (('제사', '차례', '명절', '성묘'),
+     ('제사', '우상숭배', '명절')),
+    (('타투', '문신', '피어싱'),
+     ('문신', '타투')),
+    (('정치', '투표', '선거'),
+     ('정치', '국가')),
+    (('부모', '자녀', '가족', '효도'),
+     ('부모', '자녀', '가족', '효도')),
+    (('음식', '채식', '고기'),
+     ('음식', '금식')),
+    (('영화', '음악', '문화'),
+     ('문화', '대중문화')),
+)
+# 흔해서 그것만 스친 문단은 근거로 보기 어려운 일반 개념어.
+# 이런 개념어만 들어 있고 제목에도 없으면 관련성 부족으로 제외한다.
+GENERIC_CONCEPTS = {'예배', '주일', '교회', '절제', '문화', '국가',
+                    '가족', '친구', '음식', '노동'}
+
+PRACTICE_PATTERNS = (
+    '어떻게 해야', '어떻게 살아', '실천', '적용', '해야 하나', '해야 해',
+    '나가야', '가야 해', '가야 하나', '해도 돼', '해도 되', '해도 괜찮',
+    '마셔도', '먹어도', '일해도', '쉬어도', '빠져도', '안 가도',
+    '괜찮을까', '괜찮나요', '괜찮아', '죄인가', '죄예요', '죄인지',
+    '허용', '금지', '옳은가', '바람직',
+)
+
+
+def practice_concepts(q):
+    """실천 질문의 상황 표현을 관련 개념어 목록으로 바꾼다 (v16)."""
+    text = q or ''
+    concepts = []
+    for triggers, mapped in PRACTICE_TOPICS:
+        if any(t in text for t in triggers):
+            for c in mapped:
+                if c not in concepts:
+                    concepts.append(c)
+    # 교회·예배를 빠지는/가는 실천 질문은 주일성수 쪽으로 연결한다.
+    if any(k in text for k in ('교회', '예배')) and \
+            any(k in text for k in PRACTICE_PATTERNS):
+        for c in ('주일성수', '안식일', '예배', '우선순위'):
+            if c not in concepts:
+                concepts.append(c)
+    return concepts
+
+
 def detect_intent(q):
-    """질문 의도 구분 (v13): 개념 설명 / 성경 본문 / 실천·적용 / 비교."""
+    """질문 의도 구분 (v13, v16 실천 강화): 개념/본문/실천/비교."""
     text = q or ''
     if any(k in text for k in ('차이', '다른 점', '비교', ' vs ', 'VS')):
         return 'compare'
     if any(k in text for k in ('어디에 나와', '어디서 나와', '몇 장', '몇 절',
                                 '성경 구절', '성경구절', '본문', '어느 책')):
         return 'bible'
-    if any(k in text for k in ('어떻게 해야', '어떻게 살아', '실천', '적용',
-                                '해야 하나', '해야 해', '방법')):
+    if any(k in text for k in PRACTICE_PATTERNS):
+        return 'practice'
+    # 생활 주제 표현이 있고 허용 여부를 묻는 형태면 실천으로 본다.
+    if practice_concepts(text) and any(
+            k in text for k in ('?', '요', '까', '나', '지')):
         return 'practice'
     if any(k in text for k in ('뭐야', '뭐지', '뭔가', '무엇', '궁금', '설명',
                                 '뜻', '의미', '정의', '알려')):
@@ -286,6 +361,26 @@ def query_terms(q):
     return out
 
 
+def _relevance(item, concepts):
+    """실천 매핑 개념어와의 관련성 점수 (v16). 관련 없으면 None.
+
+    - 개념어가 제목·본문에 실제로 있어야 한다.
+    - 일반 개념어(예배·주일 등)만 스치고 제목에도 없으면 제외한다.
+      무관한 자료 8건을 채우던 문제(2026-12-23 캡처) 방지.
+    - 여러 개념어가 함께 나오거나 제목에 있으면 우대한다.
+    """
+    title = item.get('title') or ''
+    preview = item.get('preview') or ''
+    present = [c for c in concepts if c in title or c in preview]
+    if not present:
+        return None
+    specific = [c for c in present if c not in GENERIC_CONCEPTS]
+    in_title = [c for c in present if c in title]
+    if not specific and not in_title:
+        return None
+    return len(specific) * 2.0 + len(in_title) * 3.0 + len(present) * 0.5
+
+
 class Searcher:
     def __init__(self, index_dir, nshard=4):
         self.index_dir = index_dir
@@ -315,9 +410,10 @@ class Searcher:
 
     def _shard_top(self, args):
         """샤드 하나에서 (rowid, score) 상위 후보를 뽑는다."""
-        si, terms, tterms, limit = args
+        si, terms, tterms, limit = args[:4]
+        match_expr = args[4] if len(args) > 4 else None
         c = self._conn(si)
-        match = ' AND '.join(f'"{t}"' for t in terms)
+        match = match_expr or ' AND '.join(f'"{t}"' for t in terms)
         score = 'bm25(f, 5.0, 1.0)'
         cnt = c.execute('SELECT count(*) FROM f WHERE f MATCH ?',
                         (match,)).fetchone()[0]
@@ -344,7 +440,11 @@ class Searcher:
         for tt in {tuple(terms), tuple(tterms)}:
             if not tt:
                 continue
-            title_match = ' AND '.join(f'title:"{t}"' for t in tt)
+            if match_expr:  # OR 검색이면 제목도 OR로 맞춘다 (v16)
+                title_match = 'title:(' + ' OR '.join(
+                    f'"{t}"' for t in tt) + ')'
+            else:
+                title_match = ' AND '.join(f'title:"{t}"' for t in tt)
             tcnt = c.execute('SELECT count(*) FROM f WHERE f MATCH ?',
                              (title_match,)).fetchone()[0]
             if 0 < tcnt <= TITLE_MAX:
@@ -356,7 +456,8 @@ class Searcher:
         top = sorted(got.items(), key=lambda kv: kv[1])[:limit]
         return si, cnt, top
 
-    def _meta(self, si, rowid, score, terms=None, allow_heresy=False):
+    def _meta(self, si, rowid, score, terms=None, allow_heresy=False,
+              allow_title_term=False):
         c = self._conn(si)
         m = c.execute('''SELECT d.title, m.preview, m.doc_id, m.chunk_index
                          FROM meta m
@@ -364,8 +465,13 @@ class Searcher:
                          WHERE m.rowid = ?''', (rowid,)).fetchone()
         if not m:
             return None
+        if any(k in (m[0] or '') for k in ('영단어', '단어장', '필기용')):
+            return None  # 단어장 등 비본문 자료 (v16)
         preview = clean_preview(m[1])
-        if is_junk(preview, terms):
+        if is_junk(preview, None if allow_title_term else terms):
+            return None
+        if allow_title_term and terms and not any(
+                t in preview or t in (m[0] or '') for t in terms):
             return None
         if not allow_heresy and is_heresy_related(m[0], preview):
             return None
@@ -429,32 +535,64 @@ class Searcher:
             item['truncated'] = True
         return item
 
-    def _run(self, terms, limit, tterms=None, allow_heresy=False):
+    def _run(self, terms, limit, tterms=None, allow_heresy=False,
+             match_expr=None, concepts=None):
         parts = list(self._pool.map(
             self._shard_top,
-            [(si, terms, tterms or terms, limit * 120)
+            [(si, terms, tterms or terms, limit * 120, match_expr)
              for si in range(self.nshard)]))
         cand = sorted(((s, si, r) for si, cnt, top in parts for r, s in top),
                       key=lambda x: x[0])
         total = sum(cnt for _, cnt, _ in parts)
         results, seen = [], set()
-        for s, si, r in cand[:1500]:  # 메타 조회 상한 (필터로 빠지는 만큼 여유 확보)
-            item = self._meta(si, r, s, terms, allow_heresy)
+        # 실천 매핑 검색(v16)은 후보를 더 훑어 관련성 필터를 통과한 것만 남긴다.
+        scan = 3000 if concepts else 1500
+        for s, si, r in cand[:scan]:
+            item = self._meta(si, r, s, terms, allow_heresy,
+                              allow_title_term=bool(concepts))
             if not item:
                 continue
+            if concepts:
+                item['_rel'] = _relevance(item, concepts)
+                if item['_rel'] is None:
+                    continue
             fingerprint = re.sub(r'\W+', '', item['preview'])[:80]
             title_key = re.sub(r'\W+', '', item['title'])[:28]
             if title_key in seen or fingerprint in seen:
                 continue
             seen.add(title_key); seen.add(fingerprint)
             results.append(item)
-            if len(results) >= limit:
+            if len(results) >= (limit * 3 if concepts else limit):
                 break
+        if concepts:
+            # 관련성 높은 순으로 다시 정렬하고, 무관한 자료로 채우지 않는다.
+            results.sort(key=lambda x: x['score'] - x.pop('_rel'))
+            results = results[:limit]
         for item in results:
             self._enrich(item)
         return results, total
 
     def search(self, q, limit=5, prev_terms=None):
+        # v16: 실천·생활 질문은 상황 표현을 개념어로 바꿔 OR 검색한다.
+        if detect_intent(q) == 'practice':
+            concepts = practice_concepts(q)
+            if concepts:
+                key = ('practice:' + ' '.join(concepts), limit)
+                with self._cache_lock:
+                    hit = self._cache.get(key)
+                    if hit is not None:
+                        self._cache.move_to_end(key)
+                        return hit[0], concepts, hit[1]
+                match_expr = ' OR '.join(f'"{c}"' for c in concepts)
+                results, total = self._run(
+                    concepts, limit, concepts,
+                    query_is_heresy_topic(q),
+                    match_expr=match_expr, concepts=concepts)
+                with self._cache_lock:
+                    self._cache[key] = (results, total)
+                    while len(self._cache) > 200:
+                        self._cache.popitem(last=False)
+                return results, concepts, total
         terms = query_terms(q)
         # v13 후속 질문 맥락: '그럼 왜 필요해?'처럼 개념어가 없으면
         # 직전 질문의 핵심 개념을 이어받아 검색한다.

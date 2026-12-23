@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI 설명 답변 모듈 (v15, 표준 라이브러리만 사용).
+"""AI 설명 답변 모듈 (v16, 표준 라이브러리만 사용).
 
 검색된 자료 문단만 근거로 개념 설명을 만든다.
 - 실패해도 조용히 사라지지 않는다. 항상 status와 한국어 message를 돌려준다.
@@ -15,6 +15,9 @@ import urllib.error
 import urllib.request
 
 NOT_FOUND = '자료에서 확인되지 않습니다.'
+# 실천 질문에 검수된 답변이 없을 때 표시 (v16, 사용자 결정)
+PENDING_TEXT = ('답변 대기중입니다. 이 질문은 아직 검수된 답변이 '
+                '준비되지 않았습니다. 담당 교역자에게 문의해 주세요.')
 MAX_PASSAGES = 8
 MAX_PASSAGE_CHARS = 1300
 MIN_TOTAL_CHARS = 200
@@ -85,7 +88,7 @@ def ai_status(cfg):
 INTENT_GUIDE = {
     'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 -> 왜 중요한가 -> 흔한 오해와 구분점 -> 정리 순서로, 자료에 있는 항목만 골라 자세히 설명하라.',
     'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 자세히 밝히고, 자료에 없는 구절은 지어내지 마라. 이어서 그 본문이 말하는 핵심 내용을 항목으로 정리하라.',
-    'practice': '질문 의도는 실천·적용이다. 먼저 개념의 뜻을 짧게 밝히고, 자료가 말하는 실천 방향을 항목마다 자세히 정리하되, 자료에 없는 조언을 새로 만들지 마라.',
+    'practice': '질문 의도는 실천·생활 질문이다. 단정적인 명령으로 답하지 마라. ■ 성경 원칙: 자료에 나온 성경 원칙과 구절을 정리, ■ 자료의 견해: 견해가 갈리면 구분해 제시, ■ 판단할 때 고려할 점: 자료 범위 안에서 고려할 점을 항목으로 정리, ■ 정리 순서로 쓰라. 자료에 없는 조언·결론을 새로 만들지 말고, 자료만으로 답할 수 없으면 정확히 "자료에서 확인되지 않습니다."라고만 답하라.',
     'compare': '질문 의도는 비교다. 두 개념을 각각 정의한 뒤 공통점과 차이점을 항목으로 구분해 자세히 설명하라.',
     'general': '질문에 직접 답하는 순서로, 소제목을 나눠 자세히 설명하라.',
 }
@@ -227,7 +230,7 @@ def call_gemini(cfg, prompt):
                 'generationConfig': {'temperature': 0.2,
                                      'maxOutputTokens': 2400},
             }, {'x-goog-api-key': key,
-                'User-Agent': 'chungmu-chatbot/15'},
+                'User-Agent': 'chungmu-chatbot/16'},
                 timeout=max(5, min(35, int(remaining))))
         except urllib.error.HTTPError as e:
             if e.code in (404, 429, 500, 502, 503, 504):
@@ -321,9 +324,13 @@ def explain(cfg, question, results, intent="general", prev_question=""):
     prompt, sources = build_prompt(question, results, intent, prev_question)
     if prompt is None:
         _log('근거 문단이 부족해 AI를 부르지 않았습니다.')
-        return {'status': 'not_found', 'text': NOT_FOUND,
-                'message': '근거 자료가 부족해 설명을 만들지 못했습니다.',
-                'sources': [], 'provider': provider}
+        if intent == 'practice':
+            return {'status': 'not_found', 'text': PENDING_TEXT,
+                    'message': '', 'sources': [], 'provider': provider}
+        return {'status': 'not_found',
+                'text': NOT_FOUND + ' 관련 자료가 충분하지 않습니다. '
+                        '담당 교역자에게 문의해 주세요.',
+                'message': '', 'sources': [], 'provider': provider}
     try:
         text = call_gemini(cfg, prompt) if provider == 'gemini' \
             else call_workers(cfg, prompt)
@@ -336,6 +343,15 @@ def explain(cfg, question, results, intent="general", prev_question=""):
         _log(f'설명 실패: {msg} ({type(e).__name__})')
         return {'status': 'error', 'text': '', 'message': msg,
                 'sources': sources, 'provider': provider}
+    if text.strip().rstrip('.') == NOT_FOUND.rstrip('.'):
+        _log('자료만으로 답할 수 없어 답변 대기중/확인 불가로 표시합니다.')
+        if intent == 'practice':
+            return {'status': 'not_found', 'text': PENDING_TEXT,
+                    'message': '', 'sources': [], 'provider': provider}
+        return {'status': 'not_found',
+                'text': NOT_FOUND + ' 관련 자료가 충분하지 않습니다. '
+                        '담당 교역자에게 문의해 주세요.',
+                'message': '', 'sources': [], 'provider': provider}
     _log(f'설명 생성 완료 ({provider}, {len(text)}자)')
     return {'status': 'ok', 'text': text, 'message': '',
             'sources': sources, 'provider': provider}

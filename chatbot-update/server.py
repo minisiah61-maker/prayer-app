@@ -13,11 +13,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from search_core import Searcher, detect_intent  # noqa: E402
 import urllib.error, urllib.request  # noqa: E402
 
-# --- AI 설명 기능 내장 (v15) ---
+# --- AI 설명 기능 내장 (v16) ---
 # 구버전 업데이트 프로그램은 explain.py를 받아오지 않으므로, 설명 코드를
 # server.py 안에 넣어 업데이트 한 번으로 반드시 동작하게 한다.
 # explain.py 파일도 같은 내용으로 함께 배포한다.
 NOT_FOUND = '자료에서 확인되지 않습니다.'
+# 실천 질문에 검수된 답변이 없을 때 표시 (v16, 사용자 결정)
+PENDING_TEXT = ('답변 대기중입니다. 이 질문은 아직 검수된 답변이 '
+                '준비되지 않았습니다. 담당 교역자에게 문의해 주세요.')
 MAX_PASSAGES = 8
 MAX_PASSAGE_CHARS = 1300
 MIN_TOTAL_CHARS = 200
@@ -88,7 +91,7 @@ def ai_status(cfg):
 INTENT_GUIDE = {
     'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 -> 왜 중요한가 -> 흔한 오해와 구분점 -> 정리 순서로, 자료에 있는 항목만 골라 자세히 설명하라.',
     'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 자세히 밝히고, 자료에 없는 구절은 지어내지 마라. 이어서 그 본문이 말하는 핵심 내용을 항목으로 정리하라.',
-    'practice': '질문 의도는 실천·적용이다. 먼저 개념의 뜻을 짧게 밝히고, 자료가 말하는 실천 방향을 항목마다 자세히 정리하되, 자료에 없는 조언을 새로 만들지 마라.',
+    'practice': '질문 의도는 실천·생활 질문이다. 단정적인 명령으로 답하지 마라. ■ 성경 원칙: 자료에 나온 성경 원칙과 구절을 정리, ■ 자료의 견해: 견해가 갈리면 구분해 제시, ■ 판단할 때 고려할 점: 자료 범위 안에서 고려할 점을 항목으로 정리, ■ 정리 순서로 쓰라. 자료에 없는 조언·결론을 새로 만들지 말고, 자료만으로 답할 수 없으면 정확히 "자료에서 확인되지 않습니다."라고만 답하라.',
     'compare': '질문 의도는 비교다. 두 개념을 각각 정의한 뒤 공통점과 차이점을 항목으로 구분해 자세히 설명하라.',
     'general': '질문에 직접 답하는 순서로, 소제목을 나눠 자세히 설명하라.',
 }
@@ -230,7 +233,7 @@ def call_gemini(cfg, prompt):
                 'generationConfig': {'temperature': 0.2,
                                      'maxOutputTokens': 2400},
             }, {'x-goog-api-key': key,
-                'User-Agent': 'chungmu-chatbot/15'},
+                'User-Agent': 'chungmu-chatbot/16'},
                 timeout=max(5, min(35, int(remaining))))
         except urllib.error.HTTPError as e:
             if e.code in (404, 429, 500, 502, 503, 504):
@@ -324,9 +327,13 @@ def explain(cfg, question, results, intent="general", prev_question=""):
     prompt, sources = build_prompt(question, results, intent, prev_question)
     if prompt is None:
         _log('근거 문단이 부족해 AI를 부르지 않았습니다.')
-        return {'status': 'not_found', 'text': NOT_FOUND,
-                'message': '근거 자료가 부족해 설명을 만들지 못했습니다.',
-                'sources': [], 'provider': provider}
+        if intent == 'practice':
+            return {'status': 'not_found', 'text': PENDING_TEXT,
+                    'message': '', 'sources': [], 'provider': provider}
+        return {'status': 'not_found',
+                'text': NOT_FOUND + ' 관련 자료가 충분하지 않습니다. '
+                        '담당 교역자에게 문의해 주세요.',
+                'message': '', 'sources': [], 'provider': provider}
     try:
         text = call_gemini(cfg, prompt) if provider == 'gemini' \
             else call_workers(cfg, prompt)
@@ -339,6 +346,15 @@ def explain(cfg, question, results, intent="general", prev_question=""):
         _log(f'설명 실패: {msg} ({type(e).__name__})')
         return {'status': 'error', 'text': '', 'message': msg,
                 'sources': sources, 'provider': provider}
+    if text.strip().rstrip('.') == NOT_FOUND.rstrip('.'):
+        _log('자료만으로 답할 수 없어 답변 대기중/확인 불가로 표시합니다.')
+        if intent == 'practice':
+            return {'status': 'not_found', 'text': PENDING_TEXT,
+                    'message': '', 'sources': [], 'provider': provider}
+        return {'status': 'not_found',
+                'text': NOT_FOUND + ' 관련 자료가 충분하지 않습니다. '
+                        '담당 교역자에게 문의해 주세요.',
+                'message': '', 'sources': [], 'provider': provider}
     _log(f'설명 생성 완료 ({provider}, {len(text)}자)')
     return {'status': 'ok', 'text': text, 'message': '',
             'sources': sources, 'provider': provider}
@@ -355,12 +371,37 @@ PIN = str(CFG.get('pin', ''))
 with open(os.path.join(BASE, 'data', 'faq.json'), encoding='utf-8') as fh:
     FAQ = [i for i in json.load(fh)['items'] if i.get('grade') == 'public']
 
+# 자주 나올 실천·생활 질문 FAQ (v16, 사용자 결정):
+# 교역자 검수 전이라 답변을 지어내지 않고 '답변 대기중입니다'로 표시한다.
+# 나중에 data/faq.json에 같은 질문으로 검수된 답변을 넣으면
+# 그 답변이 아래 대기 항목을 대신해 공개된다.
+PENDING_FAQ_QUESTIONS = [
+    '시험기간에 교회 나가야 하나요?',
+    '주일에 일해도 되나요?',
+    '술을 마셔도 되나요?',
+    '담배를 피워도 되나요?',
+    '게임을 많이 해도 괜찮나요?',
+    '연애는 어떻게 해야 하나요?',
+    '직장 회식에서 술을 권하면 어떻게 해야 하나요?',
+    '헌금은 얼마나 해야 하나요?',
+    '명절 제사에 참여해도 되나요?',
+    '학교에서 신앙을 어떻게 지켜야 하나요?',
+]
+_known_q = {i.get('question') for i in FAQ}
+for _q in PENDING_FAQ_QUESTIONS:
+    if _q not in _known_q:
+        FAQ.append({'question': _q,
+                    'answer': '답변 대기중입니다. 담당 교역자 검수 후 '
+                              '답변이 공개됩니다.',
+                    'source': '답변 대기중 (교역자 검수 전)',
+                    'grade': 'public', 'pending': True})
+
 SEARCHER = Searcher(INDEX_DIR)
 
 
 PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>충무교회 챗봇 (테스트 v15)</title>
+<title>충무교회 챗봇 (테스트 v16)</title>
 <style>
 :root{--ink:#243447;--muted:#6b7a8d;--teal:#1f7a72;--teal-d:#155e57;--bg:#f3f6f5;--card:#fff;--line:#dde6e3;--gold:#c9a45c}
 *{box-sizing:border-box}body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:var(--bg);color:var(--ink);margin:0;line-height:1.65}
@@ -378,6 +419,7 @@ h2::before{content:'';width:5px;height:19px;background:var(--gold);border-radius
 .faq-q{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:14px;margin:10px 0 0;padding:15px 18px;font-size:16px;font-weight:600;color:var(--ink);cursor:pointer;box-shadow:0 2px 8px rgba(36,52,71,.05)}
 .faq-q:hover{border-color:var(--teal)}
 .faq-q .chev{color:var(--teal);font-weight:400;transition:transform .2s}
+.pending-badge{background:#fdf6e7;border:1px solid #ecd9a8;color:#8a6d1f;font-size:12px;font-weight:700;border-radius:999px;padding:2px 9px;margin-left:8px;white-space:nowrap}
 .faq-q.open{background:var(--teal);border-color:var(--teal);color:#fff}
 .faq-q.open .chev{color:#fff;transform:rotate(180deg)}
 .ans{display:none;background:var(--card);border:1px solid var(--line);border-left:5px solid var(--teal);border-radius:0 14px 14px 0;padding:16px 18px;margin:8px 0 14px;box-shadow:0 2px 8px rgba(36,52,71,.05)}
@@ -424,7 +466,7 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 @media(max-width:560px){header h1{font-size:25px}.row{flex-direction:column}#pin,#q,.go{width:100%}}
 </style></head><body><div class="wrap">
-<header><div class="church">CHUNGMU CHURCH · 테스트 v15</div><h1>충무교회 챗봇</h1>
+<header><div class="church">CHUNGMU CHURCH · 테스트 v16</div><h1>충무교회 챗봇</h1>
 <p>복음으로 사람을 살리고 키우고 고치는 생명공동체</p>
 <div class="flow"><span class="step">질문하기</span><span class="arrow">→</span><span class="step">자료에서 찾기</span><span class="arrow">→</span><span class="step">출처와 함께 확인</span></div></header>
 <h2>자주 묻는 질문</h2><p class="sub">질문을 한 번 누르면 답이 펼쳐지고, 다시 누르면 접힙니다.</p><div id="faq"></div>
@@ -434,7 +476,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 <input id="q" placeholder="궁금한 내용을 입력하세요 (예: 성육신)">
 <button class="go" onclick="go()">검색</button></div></div>
 <div id="out"></div>
-<footer>충무교회 챗봇 테스트 v15 · 답변은 교회 자료를 근거로 합니다</footer>
+<footer>충무교회 챗봇 테스트 v16 · 답변은 교회 자료를 근거로 합니다</footer>
 </div>
 <script>
 function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
@@ -472,7 +514,7 @@ return found.length?'<div class="keyinfo">'+found.map(function(x){return '<span>
 fetch('/api/faq').then(r=>r.json()).then(d=>{const el=document.getElementById('faq');
 d.items.forEach(i=>{const b=document.createElement('button');b.className='faq-q';
 b.setAttribute('aria-expanded','false');
-b.innerHTML='<span>'+esc(i.question)+'</span><span class="chev">▾</span>';
+b.innerHTML='<span>'+esc(i.question)+(i.pending?'<span class="pending-badge">답변 대기중</span>':'')+'</span><span class="chev">▾</span>';
 const a=document.createElement('div');a.className='ans';
 a.innerHTML=esc(i.answer)+keyInfo(i.answer)+'<br><span class="src">출처 · '+esc(i.source)+'</span>';
 b.onclick=()=>{const open=a.classList.toggle('show');
@@ -492,12 +534,12 @@ body:JSON.stringify({q:document.getElementById('q').value,pin:document.getElemen
 .then(async r=>{const d=await r.json();
 if(!r.ok){out.innerHTML='<div class="notice">'+esc(d.error)+'</div>';return;}
 lastQ=document.getElementById('q').value;lastTerms=d.terms||[];
-if(!d.results.length){out.innerHTML='<div class="notice">자료에서 확인되지 않습니다. 다른 표현으로 다시 검색해 보세요.</div>';return;}
+if(!d.results.length){out.innerHTML='<div class="notice"><b>답변 대기중입니다.</b> 이 질문에 대한 검수된 답변이 아직 준비되지 않았습니다. 담당 교역자에게 문의해 주세요. 다른 표현으로 다시 검색해 보셔도 됩니다.</div>';return;}
 var ex='';
 if(d.explanation&&d.explanation.text){ex='<div class="explain"><h3>자료를 근거로 한 설명</h3><div class="body">'+renderExplain(d.explanation.text,d.terms)+'</div>'+
 (d.explanation.sources&&d.explanation.sources.length?'<div class="keyinfo">'+d.explanation.sources.map(function(s){return '<span>['+s.n+'] '+esc(s.title)+'</span>';}).join('')+'</div>':'')+'</div>';}
 else if(d.explanation&&d.explanation.message){ex='<div class="notice"><b>설명 안내:</b> '+esc(d.explanation.message)+'</div>';}
-out.innerHTML=ex+'<p class="sub">근거 자료 '+d.results.length+'건 · 핵심어: '+esc((d.terms||[]).join(', '))+'</p>'+
+out.innerHTML=ex+'<p class="sub">근거 자료 '+d.results.length+'건'+(d.results.length<3?' (관련 자료가 적어 있는 만큼만 보여드립니다)':'')+' · 핵심어: '+esc((d.terms||[]).join(', '))+'</p>'+
 d.results.map((x,i)=>{var c=srcColor(x.title);
 var more=(x.more&&x.more.length)?x.more:[];
 var tail=(x.truncated&&!/[.!?…。」”]$/.test(x.preview))?' …':'';
