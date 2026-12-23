@@ -28,7 +28,7 @@ SEARCHER = Searcher(INDEX_DIR)
 
 PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>충무교회 챗봇 (테스트 v9)</title>
+<title>충무교회 챗봇 (테스트 v10)</title>
 <style>
 :root{--ink:#243447;--muted:#6b7a8d;--teal:#1f7a72;--teal-d:#155e57;--bg:#f3f6f5;--card:#fff;--line:#dde6e3;--gold:#c9a45c}
 *{box-sizing:border-box}body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:var(--bg);color:var(--ink);margin:0;line-height:1.65}
@@ -85,7 +85,7 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 @media(max-width:560px){header h1{font-size:25px}.row{flex-direction:column}#pin,#q,.go{width:100%}}
 </style></head><body><div class="wrap">
-<header><div class="church">CHUNGMU CHURCH · 테스트 v9</div><h1>충무교회 챗봇</h1>
+<header><div class="church">CHUNGMU CHURCH · 테스트 v10</div><h1>충무교회 챗봇</h1>
 <p>복음으로 사람을 살리고 키우고 고치는 생명공동체</p>
 <div class="flow"><span class="step">질문하기</span><span class="arrow">→</span><span class="step">자료에서 찾기</span><span class="arrow">→</span><span class="step">출처와 함께 확인</span></div></header>
 <h2>자주 묻는 질문</h2><p class="sub">질문을 한 번 누르면 답이 펼쳐지고, 다시 누르면 접힙니다.</p><div id="faq"></div>
@@ -95,7 +95,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 <input id="q" placeholder="궁금한 내용을 입력하세요 (예: 성육신)">
 <button class="go" onclick="go()">검색</button></div></div>
 <div id="out"></div>
-<footer>충무교회 챗봇 테스트 v9 · 답변은 교회 자료를 근거로 합니다</footer>
+<footer>충무교회 챗봇 테스트 v10 · 답변은 교회 자료를 근거로 합니다</footer>
 </div>
 <script>
 function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}

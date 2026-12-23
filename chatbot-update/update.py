@@ -130,8 +130,9 @@ def main():
     return 0
 
 
-def say(*args):
-    print(*args, flush=True)
+def say(*args, **kwargs):
+    kwargs.setdefault("flush", True)
+    print(*args, **kwargs)
 
 
 def read_port():
@@ -176,6 +177,7 @@ def download_exe():
             req = urllib.request.Request(
                 DOWNLOAD_URL, headers={"User-Agent": "chungmu-chatbot-share"})
             done = 0
+            shown_mb = -1
             with urllib.request.urlopen(req, timeout=60) as r, \
                     open(tmp, "wb") as f:
                 while True:
@@ -184,7 +186,10 @@ def download_exe():
                         break
                     f.write(chunk)
                     done += len(chunk)
-                    say(f"\r  {done // (1024 * 1024)} MB 내려받음", end="")
+                    mb = done // (1024 * 1024)
+                    if mb != shown_mb:
+                        shown_mb = mb
+                        say(f"\r  {mb} MB 내려받음", end="")
             say()
             if os.path.getsize(tmp) < MIN_EXE_SIZE:
                 raise IOError("내려받은 파일이 너무 작습니다.")
