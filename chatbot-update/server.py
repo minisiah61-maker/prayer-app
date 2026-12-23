@@ -6,19 +6,19 @@
 - POST /api/search  : {"q": "...", "pin": "..."} PIN 틀리면 403
 설정은 config.json 에서 읽는다 (index_dir, port, pin).
 """
-import json, os, sys, threading, time, webbrowser
+import hmac, json, os, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from search_core import Searcher, detect_intent  # noqa: E402
 import urllib.error, urllib.request  # noqa: E402
 
-# --- AI 설명 기능 내장 (v16) ---
+# --- AI 설명 기능 내장 (v17) ---
 # 구버전 업데이트 프로그램은 explain.py를 받아오지 않으므로, 설명 코드를
 # server.py 안에 넣어 업데이트 한 번으로 반드시 동작하게 한다.
 # explain.py 파일도 같은 내용으로 함께 배포한다.
 NOT_FOUND = '자료에서 확인되지 않습니다.'
-# 실천 질문에 검수된 답변이 없을 때 표시 (v16, 사용자 결정)
+# 실천 질문에 검수된 답변이 없을 때 표시 (v17, 사용자 결정)
 PENDING_TEXT = ('답변 대기중입니다. 이 질문은 아직 검수된 답변이 '
                 '준비되지 않았습니다. 담당 교역자에게 문의해 주세요.')
 MAX_PASSAGES = 8
@@ -233,7 +233,7 @@ def call_gemini(cfg, prompt):
                 'generationConfig': {'temperature': 0.2,
                                      'maxOutputTokens': 2400},
             }, {'x-goog-api-key': key,
-                'User-Agent': 'chungmu-chatbot/16'},
+                'User-Agent': 'chungmu-chatbot/17'},
                 timeout=max(5, min(35, int(remaining))))
         except urllib.error.HTTPError as e:
             if e.code in (404, 429, 500, 502, 503, 504):
@@ -368,13 +368,33 @@ if not os.path.isabs(INDEX_DIR):
     INDEX_DIR = os.path.join(BASE, INDEX_DIR)
 PORT = int(CFG.get('port', 8765))
 PIN = str(CFG.get('pin', ''))
+ADMIN_CODE = str(CFG.get('admin_code', '') or '')
+
+# FAQ 카테고리 (v17, 사용자 지시): 신앙·일상 등 주제별로 나눈다.
+FAQ_CATEGORIES = ['교회 안내', '예배·모임', '신앙 기초', '일상·실천',
+                  '성경 궁금증']
+_CATEGORY_MAP = {
+    '교회 비전': '교회 안내', '새가족 등록': '교회 안내',
+    '교회 안내': '교회 안내', '예배·모임': '예배·모임',
+    '신앙생활': '신앙 기초', '신앙적인 궁금증': '신앙 기초',
+    '기독교적 변증': '신앙 기초', '신앙 기초': '신앙 기초',
+    '일상·실천': '일상·실천', '실천·생활': '일상·실천',
+    '성경 용어·지명·문화': '성경 궁금증', '성경 궁금증': '성경 궁금증',
+}
+
+
+def _norm_category(value):
+    return _CATEGORY_MAP.get(str(value or '').strip(), '신앙 기초')
+
+
 with open(os.path.join(BASE, 'data', 'faq.json'), encoding='utf-8') as fh:
-    FAQ = [i for i in json.load(fh)['items'] if i.get('grade') == 'public']
+    _BASE_FAQ = [dict(i, category=_norm_category(i.get('category')))
+                 for i in json.load(fh)['items']
+                 if i.get('grade') == 'public']
 
 # 자주 나올 실천·생활 질문 FAQ (v16, 사용자 결정):
 # 교역자 검수 전이라 답변을 지어내지 않고 '답변 대기중입니다'로 표시한다.
-# 나중에 data/faq.json에 같은 질문으로 검수된 답변을 넣으면
-# 그 답변이 아래 대기 항목을 대신해 공개된다.
+# v17부터는 관리자 화면(/admin)에서 답변을 입력하면 즉시 공개된다.
 PENDING_FAQ_QUESTIONS = [
     '시험기간에 교회 나가야 하나요?',
     '주일에 일해도 되나요?',
@@ -387,21 +407,79 @@ PENDING_FAQ_QUESTIONS = [
     '명절 제사에 참여해도 되나요?',
     '학교에서 신앙을 어떻게 지켜야 하나요?',
 ]
-_known_q = {i.get('question') for i in FAQ}
-for _q in PENDING_FAQ_QUESTIONS:
-    if _q not in _known_q:
-        FAQ.append({'question': _q,
-                    'answer': '답변 대기중입니다. 담당 교역자 검수 후 '
-                              '답변이 공개됩니다.',
-                    'source': '답변 대기중 (교역자 검수 전)',
-                    'grade': 'public', 'pending': True})
+
+# 교역자 입력 답변 저장 파일 (v17). 업데이트해도 건드리지 않는다.
+ADMIN_FAQ_PATH = os.path.join(BASE, 'data', 'faq_admin.json')
+FAQ_LOCK = threading.Lock()
+
+
+def _load_admin_store():
+    try:
+        with open(ADMIN_FAQ_PATH, encoding='utf-8') as fh:
+            store = json.load(fh)
+        return {'items': store.get('items') or [],
+                'deleted': store.get('deleted') or []}
+    except Exception:
+        return {'items': [], 'deleted': []}
+
+
+def _save_admin_store(store):
+    os.makedirs(os.path.dirname(ADMIN_FAQ_PATH), exist_ok=True)
+    tmp = ADMIN_FAQ_PATH + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(store, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, ADMIN_FAQ_PATH)
+
+
+def build_faq():
+    """기본 FAQ + 답변 대기중 + 교역자 입력 답변을 합친다 (v17)."""
+    items = [dict(i) for i in _BASE_FAQ]
+    known = {i.get('question') for i in items}
+    for q in PENDING_FAQ_QUESTIONS:
+        if q not in known:
+            items.append({
+                'question': q,
+                'answer': '답변 대기중입니다. 담당 교역자 검수 후 '
+                          '답변이 공개됩니다.',
+                'source': '답변 대기중 (교역자 검수 전)',
+                'category': '일상·실천',
+                'grade': 'public', 'pending': True})
+    store = _load_admin_store()
+    deleted = set(store['deleted'])
+    items = [i for i in items if i.get('question') not in deleted]
+    by_q = {i.get('question'): i for i in items}
+    for entry in store['items']:
+        q = str(entry.get('question') or '').strip()
+        if not q or q in deleted:
+            continue
+        item = {'question': q,
+                'answer': str(entry.get('answer') or '').strip(),
+                'source': str(entry.get('source')
+                              or '담당 교역자 답변').strip(),
+                'category': _norm_category(entry.get('category')),
+                'grade': 'public', 'pending': False}
+        if q in by_q:
+            by_q[q].update(item)  # 답변 대기중 해제·즉시 공개
+        else:
+            items.append(item)
+            by_q[q] = item
+    return items
+
+
+FAQ = build_faq()
+
+
+def admin_ready():
+    """관리자 코드가 안전하게 설정됐는지 (값은 노출하지 않는다)."""
+    return len(ADMIN_CODE) >= 8 and ADMIN_CODE != PIN
+
 
 SEARCHER = Searcher(INDEX_DIR)
 
 
 PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>충무교회 챗봇 (테스트 v16)</title>
+<title>충무교회 챗봇 (테스트 v17)</title>
 <style>
 :root{--ink:#243447;--muted:#6b7a8d;--teal:#1f7a72;--teal-d:#155e57;--bg:#f3f6f5;--card:#fff;--line:#dde6e3;--gold:#c9a45c}
 *{box-sizing:border-box}body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:var(--bg);color:var(--ink);margin:0;line-height:1.65}
@@ -419,7 +497,7 @@ h2::before{content:'';width:5px;height:19px;background:var(--gold);border-radius
 .faq-q{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:14px;margin:10px 0 0;padding:15px 18px;font-size:16px;font-weight:600;color:var(--ink);cursor:pointer;box-shadow:0 2px 8px rgba(36,52,71,.05)}
 .faq-q:hover{border-color:var(--teal)}
 .faq-q .chev{color:var(--teal);font-weight:400;transition:transform .2s}
-.pending-badge{background:#fdf6e7;border:1px solid #ecd9a8;color:#8a6d1f;font-size:12px;font-weight:700;border-radius:999px;padding:2px 9px;margin-left:8px;white-space:nowrap}
+.cat-head{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:#eef4f2;border:1px solid var(--line);border-radius:14px;margin:16px 0 0;padding:13px 18px;font-size:17px;font-weight:800;color:var(--teal-d);cursor:pointer;font-family:inherit}.cat-head .chev{transition:transform .2s}.cat-head.open .chev{transform:rotate(180deg)}.cat-body{display:none;padding:2px 0 8px}.cat-body.show{display:block}.cat-count{background:#fff;border:1px solid var(--line);border-radius:999px;padding:1px 10px;font-size:12.5px;font-weight:700;color:var(--muted)}.pending-badge{background:#fdf6e7;border:1px solid #ecd9a8;color:#8a6d1f;font-size:12px;font-weight:700;border-radius:999px;padding:2px 9px;margin-left:8px;white-space:nowrap}
 .faq-q.open{background:var(--teal);border-color:var(--teal);color:#fff}
 .faq-q.open .chev{color:#fff;transform:rotate(180deg)}
 .ans{display:none;background:var(--card);border:1px solid var(--line);border-left:5px solid var(--teal);border-radius:0 14px 14px 0;padding:16px 18px;margin:8px 0 14px;box-shadow:0 2px 8px rgba(36,52,71,.05)}
@@ -466,17 +544,17 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 @media(max-width:560px){header h1{font-size:25px}.row{flex-direction:column}#pin,#q,.go{width:100%}}
 </style></head><body><div class="wrap">
-<header><div class="church">CHUNGMU CHURCH · 테스트 v16</div><h1>충무교회 챗봇</h1>
+<header><div class="church">CHUNGMU CHURCH · 테스트 v17</div><h1>충무교회 챗봇</h1>
 <p>복음으로 사람을 살리고 키우고 고치는 생명공동체</p>
 <div class="flow"><span class="step">질문하기</span><span class="arrow">→</span><span class="step">자료에서 찾기</span><span class="arrow">→</span><span class="step">출처와 함께 확인</span></div></header>
-<h2>자주 묻는 질문</h2><p class="sub">질문을 한 번 누르면 답이 펼쳐지고, 다시 누르면 접힙니다.</p><div id="faq"></div>
+<h2>자주 묻는 질문</h2><p class="sub">주제(카테고리)를 누르면 질문이 펼쳐지고, 질문을 누르면 답이 나옵니다.</p><div id="faq"></div>
 <h2>성도 전용 자료 검색</h2><p class="sub">PIN을 입력한 성도만 자료 검색을 사용할 수 있습니다. 검색 결과는 자료 문단과 출처를 함께 보여줍니다.</p>
 <div class="search-box"><div class="row">
 <input id="pin" type="password" placeholder="PIN" inputmode="numeric">
 <input id="q" placeholder="궁금한 내용을 입력하세요 (예: 성육신)">
 <button class="go" onclick="go()">검색</button></div></div>
 <div id="out"></div>
-<footer>충무교회 챗봇 테스트 v16 · 답변은 교회 자료를 근거로 합니다</footer>
+<footer>충무교회 챗봇 테스트 v17 · 답변은 교회 자료를 근거로 합니다</footer>
 </div>
 <script>
 function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
@@ -512,7 +590,18 @@ var found=[],re=/(오전\s?\d{1,2}:\d{2}|오후\s?\d{1,2}:\d{2}|\d{2,3}-\d{3,4}-
 while((m=re.exec(answer))&&found.length<6){if(found.indexOf(m[1])<0)found.push(m[1]);}
 return found.length?'<div class="keyinfo">'+found.map(function(x){return '<span>'+esc(x)+'</span>';}).join('')+'</div>':'';}
 fetch('/api/faq').then(r=>r.json()).then(d=>{const el=document.getElementById('faq');
-d.items.forEach(i=>{const b=document.createElement('button');b.className='faq-q';
+(d.categories||[]).forEach(function(cat){
+const items=d.items.filter(function(i){return i.category===cat;});
+if(!items.length)return;
+const head=document.createElement('button');head.className='cat-head';
+head.setAttribute('aria-expanded','false');
+head.innerHTML='<span>'+esc(cat)+' <span class="cat-count">'+items.length+'개</span></span><span class="chev">▾</span>';
+const body=document.createElement('div');body.className='cat-body';
+head.onclick=()=>{const open=body.classList.toggle('show');
+head.classList.toggle('open',open);
+head.setAttribute('aria-expanded',open?'true':'false');};
+el.appendChild(head);el.appendChild(body);
+items.forEach(i=>{const b=document.createElement('button');b.className='faq-q';
 b.setAttribute('aria-expanded','false');
 b.innerHTML='<span>'+esc(i.question)+(i.pending?'<span class="pending-badge">답변 대기중</span>':'')+'</span><span class="chev">▾</span>';
 const a=document.createElement('div');a.className='ans';
@@ -520,7 +609,7 @@ a.innerHTML=esc(i.answer)+keyInfo(i.answer)+'<br><span class="src">출처 · '+e
 b.onclick=()=>{const open=a.classList.toggle('show');
 b.classList.toggle('open',open);
 b.setAttribute('aria-expanded',open?'true':'false');};
-el.appendChild(b);el.appendChild(a);});});
+body.appendChild(b);body.appendChild(a);});});});
 function toggleMore(btn){var body=btn.nextElementSibling;
 var open=body.classList.toggle('show');
 btn.textContent=open?'접기 ▴':'더 보기 ▾';
@@ -560,6 +649,98 @@ return '<div class="result" style="border-top:4px solid '+c+'"><div class="head"
 </script></body></html>"""
 
 
+ADMIN_PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>충무교회 챗봇 교역자 답변 입력 (테스트 v17)</title>
+<style>
+body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:#f3f6f5;color:#243447;margin:0;line-height:1.65}
+.wrap{max-width:760px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:24px}h2{font-size:18px;margin:28px 0 8px}
+.sub{color:#6b7a8d;font-size:14px}
+.card{background:#fff;border:1px solid #dde6e3;border-radius:16px;padding:18px;margin:14px 0}
+label{display:block;font-weight:700;margin:12px 0 4px}
+input,select,textarea{width:100%;font-size:16px;padding:11px 13px;border:1px solid #dde6e3;border-radius:10px;font-family:inherit;box-sizing:border-box}
+textarea{min-height:130px}
+button{background:#1f7a72;color:#fff;border:0;border-radius:10px;padding:11px 22px;font-size:15px;font-weight:700;cursor:pointer;font-family:inherit}
+button.sub-btn{background:#eef4f2;color:#155e57;border:1px solid #dde6e3}
+button.del{background:#fdf0f0;color:#a63d3d;border:1px solid #f0d5d5}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.item{border-top:1px solid #dde6e3;padding:12px 0}
+.item:first-child{border-top:0}
+.badge{background:#fdf6e7;border:1px solid #ecd9a8;color:#8a6d1f;font-size:12px;font-weight:700;border-radius:999px;padding:2px 9px;margin-left:6px}
+.cat{color:#155e57;font-weight:700;font-size:13px}
+#msg{white-space:pre-line}
+</style></head><body><div class="wrap">
+<h1>교역자 답변 입력</h1>
+<p class="sub">관리자 코드를 넣으면 FAQ 질문에 답변을 입력·수정·삭제할 수 있습니다.
+저장하면 챗봇 화면에 바로 공개되고, "답변 대기중" 표시가 사라집니다.
+관리자 코드는 이 화면에만 입력하고, 다른 사람에게 알려주지 마세요.</p>
+<div class="card">
+<label for="code">관리자 코드</label>
+<input id="code" type="password" autocomplete="off" placeholder="config.json에 정한 관리자 코드">
+<div class="row"><button onclick="loadList()">질문 목록 불러오기</button></div>
+<p id="msg" class="sub"></p>
+</div>
+<div class="card" id="edit-card" style="display:none">
+<h2 style="margin-top:0">답변 입력·수정</h2>
+<label for="q">질문</label><input id="q" placeholder="예: 시험기간에 교회 나가야 하나요?">
+<label for="cat">카테고리</label>
+<select id="cat"><option>교회 안내</option><option>예배·모임</option>
+<option>신앙 기초</option><option selected>일상·실천</option>
+<option>성경 궁금증</option></select>
+<label for="a">답변</label><textarea id="a" placeholder="검수된 답변을 입력하세요"></textarea>
+<label for="src">출처 (선택)</label><input id="src" placeholder="예: 담당 교역자 답변">
+<div class="row"><button onclick="save()">저장하고 바로 공개</button>
+<button class="sub-btn" onclick="clearForm()">새 질문 입력</button></div>
+</div>
+<div class="card" id="list-card" style="display:none">
+<h2 style="margin-top:0">FAQ 질문 목록</h2><div id="list"></div>
+</div>
+</div>
+<script>
+function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
+function code(){return document.getElementById('code').value;}
+function msg(t){document.getElementById('msg').textContent=t;}
+function api(path,body){return fetch(path,{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+.then(async r=>{var d=await r.json();if(!r.ok)throw new Error(d.error||'오류');return d;});}
+function loadList(){msg('불러오는 중입니다...');
+api('/api/admin/list',{code:code()}).then(function(d){
+msg('질문 '+d.items.length+'개를 불러왔습니다.');
+document.getElementById('edit-card').style.display='block';
+document.getElementById('list-card').style.display='block';
+var el=document.getElementById('list');el.innerHTML='';
+d.items.forEach(function(i){
+var div=document.createElement('div');div.className='item';
+div.innerHTML='<span class="cat">'+esc(i.category)+'</span><br><b>'+esc(i.question)+'</b>'+
+(i.pending?'<span class="badge">답변 대기중</span>':'')+
+'<div class="row"><button class="sub-btn">답변 입력·수정</button>'+
+'<button class="del">삭제</button></div>';
+var btns=div.querySelectorAll('button');
+btns[0].onclick=function(){document.getElementById('q').value=i.question;
+document.getElementById('cat').value=i.category;
+document.getElementById('a').value=i.pending?'':i.answer;
+document.getElementById('src').value=i.pending?'':(i.source||'');
+window.scrollTo(0,0);};
+btns[1].onclick=function(){if(!confirm('이 질문을 FAQ에서 삭제할까요?'))return;
+api('/api/admin/faq',{code:code(),action:'delete',question:i.question})
+.then(function(){msg('삭제했습니다. 챗봇 화면에도 바로 반영됩니다.');loadList();})
+.catch(function(e){msg(e.message);});};
+el.appendChild(div);});
+}).catch(function(e){msg(e.message);});}
+function clearForm(){['q','a','src'].forEach(function(id){
+document.getElementById(id).value='';});}
+function save(){var q=document.getElementById('q').value.trim();
+var a=document.getElementById('a').value.trim();
+if(!q||!a){msg('질문과 답변을 모두 입력해 주세요.');return;}
+api('/api/admin/faq',{code:code(),action:'upsert',question:q,answer:a,
+category:document.getElementById('cat').value,
+source:document.getElementById('src').value.trim()})
+.then(function(){msg('저장했습니다. 챗봇 화면에 바로 공개됩니다.');loadList();})
+.catch(function(e){msg(e.message);});}
+</script></body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype='application/json; charset=utf-8'):
         data = body if isinstance(body, bytes) else body.encode('utf-8')
@@ -573,18 +754,96 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/':
             self._send(200, PAGE, 'text/html; charset=utf-8')
+        elif self.path == '/admin':
+            self._send(200, ADMIN_PAGE, 'text/html; charset=utf-8')
         elif self.path == '/api/faq':
-            self._send(200, json.dumps({'items': FAQ}, ensure_ascii=False))
+            with FAQ_LOCK:
+                items = list(FAQ)
+            self._send(200, json.dumps(
+                {'items': items, 'categories': FAQ_CATEGORIES},
+                ensure_ascii=False))
         else:
             self._send(404, json.dumps({'error': 'not found'}, ensure_ascii=False))
 
+
+    _admin_fails = {}
+
+    def _check_admin(self, body):
+        """관리자 코드 확인. 실패하면 (코드, 메시지)를 돌려준다."""
+        if not admin_ready():
+            return (403, '관리자 코드가 아직 설정되지 않았습니다. '
+                         'config.json에 admin_code를 8자 이상으로 정하고 '
+                         '(성도 PIN과 다르게) 서버를 다시 시작해 주세요.')
+        ip = self.address_string()
+        now = time.time()
+        fails = [t for t in self._admin_fails.get(ip, [])
+                 if now - t < 600]
+        self._admin_fails[ip] = fails
+        if len(fails) >= 10:
+            return (429, '관리자 코드 시도가 너무 많습니다. '
+                         '10분 뒤 다시 시도해 주세요.')
+        given = str(body.get('code', '') or '')
+        if not hmac.compare_digest(given, ADMIN_CODE):
+            fails.append(now)
+            return (403, '관리자 코드가 올바르지 않습니다.')
+        return None
+
+    def _admin(self, body):
+        global FAQ
+        err = self._check_admin(body)
+        if err:
+            return self._send(err[0], json.dumps(
+                {'error': err[1]}, ensure_ascii=False))
+        if self.path == '/api/admin/list':
+            with FAQ_LOCK:
+                items = list(FAQ)
+            return self._send(200, json.dumps(
+                {'items': items, 'categories': FAQ_CATEGORIES},
+                ensure_ascii=False))
+        action = str(body.get('action', '') or '')
+        question = str(body.get('question', '') or '').strip()[:200]
+        if not question:
+            return self._send(400, json.dumps(
+                {'error': '질문을 입력해 주세요.'}, ensure_ascii=False))
+        with FAQ_LOCK:
+            store = _load_admin_store()
+            if action == 'delete':
+                store['items'] = [i for i in store['items']
+                                  if i.get('question') != question]
+                if question not in store['deleted']:
+                    store['deleted'].append(question)
+            elif action == 'upsert':
+                answer = str(body.get('answer', '') or '').strip()[:4000]
+                if not answer:
+                    return self._send(400, json.dumps(
+                        {'error': '답변을 입력해 주세요.'},
+                        ensure_ascii=False))
+                store['deleted'] = [q for q in store['deleted']
+                                    if q != question]
+                store['items'] = [i for i in store['items']
+                                  if i.get('question') != question]
+                store['items'].append({
+                    'question': question, 'answer': answer,
+                    'category': _norm_category(body.get('category')),
+                    'source': str(body.get('source', '') or '').strip()[:200]
+                              or '담당 교역자 답변'})
+            else:
+                return self._send(400, json.dumps(
+                    {'error': '알 수 없는 요청입니다.'}, ensure_ascii=False))
+            _save_admin_store(store)
+            FAQ = build_faq()  # 입력 즉시 공개·답변 대기중 해제
+        self._send(200, json.dumps({'ok': True}, ensure_ascii=False))
+
     def do_POST(self):
-        if self.path != '/api/search':
+        if self.path not in ('/api/search', '/api/admin/list',
+                             '/api/admin/faq'):
             return self._send(404, json.dumps({'error': 'not found'}, ensure_ascii=False))
         try:
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
         except Exception:
             return self._send(400, json.dumps({'error': '잘못된 요청입니다.'}, ensure_ascii=False))
+        if self.path.startswith('/api/admin/'):
+            return self._admin(body)
         if PIN == '1234':
             return self._send(403, json.dumps(
                 {'error': '기본 PIN(1234) 상태에서는 검색이 막혀 있습니다. '
@@ -660,6 +919,9 @@ if __name__ == '__main__':
     if not _ai['has_gemini_key'] and _ai['provider'] == 'gemini':
         print('경고: gemini_api_key가 비어 있어 설명이 나오지 않습니다. '
               'config.json을 확인하세요.')
+    print('교역자 답변 입력: ' + ('사용 가능 (/admin)' if admin_ready()
+          else '관리자 코드 미설정 — config.json에 admin_code를 '
+               '8자 이상, 성도 PIN과 다르게 정하세요'))
     if missing:
         print(f'경고: 인덱스 파일이 없습니다: {missing} (FAQ는 동작, 검색은 오류)')
         print('인덱스_만들기.bat을 실행해 원본 MD 자료에서 인덱스를 만드세요.')

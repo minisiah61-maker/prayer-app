@@ -285,7 +285,8 @@ PRACTICE_TOPICS = (
 # 흔해서 그것만 스친 문단은 근거로 보기 어려운 일반 개념어.
 # 이런 개념어만 들어 있고 제목에도 없으면 관련성 부족으로 제외한다.
 GENERIC_CONCEPTS = {'예배', '주일', '교회', '절제', '문화', '국가',
-                    '가족', '친구', '음식', '노동'}
+                    '가족', '친구', '음식', '노동', '하나님', '성경',
+                    '예수', '죽음', '죄', '믿음', '은혜', '기도'}
 
 PRACTICE_PATTERNS = (
     '어떻게 해야', '어떻게 살아', '실천', '적용', '해야 하나', '해야 해',
@@ -314,6 +315,68 @@ def practice_concepts(q):
     return concepts
 
 
+
+# 개념 질문 표현 사전 (v17):
+# "예수님이 왜 죽으셨어요?"처럼 일상 표현으로 묻는 심오한 질문도
+# FAQ로 돌리지 않고 개념어로 바꿔 검색+AI 설명으로 답한다.
+# (질문 표현, 개념어 목록)
+CONCEPT_TOPICS = (
+    (('왜 죽으', '왜 십자가', '십자가에 죽', '십자가에서 죽', '예수님의 죽음',
+      '예수님 죽음', '대신 죽'),
+     ('십자가', '대속', '속죄')),
+    (('하나님이 계신', '하나님 계신', '하나님이 있', '하나님은 있',
+      '신은 있', '신이 있', '하나님 존재'),
+     ('변증', '무신론', '유신론', '존재론')),
+    (('하나님이 세', '성부 성자 성령', '삼위', '한 분인데 세'),
+     ('삼위일체', '성부', '성자', '성령')),
+    (('미리 정하', '예정', '선택받', '자유의지', '자유 의지'),
+     ('예정', '선택', '자유의지')),
+    (('왜 악', '악의 문제', '왜 고통', '왜 고난', '선하신데 왜',
+      '하나님은 왜 침묵', '왜 침묵하'),
+     ('악', '고난', '섭리')),
+    (('죽으면', '죽은 뒤', '죽고 나면', '사후', '천국 가', '지옥 가',
+      '죽음 이후'),
+     ('죽음', '천국', '지옥', '부활')),
+    (('구원받았는지', '구원 받았는지', '천국 갈 수 있', '구원의 확신'),
+     ('구원', '확신', '칭의')),
+    (('기도해도 응답', '기도 응답', '응답이 없', '응답 없'),
+     ('기도', '응답')),
+    (('성경 믿을', '성경이 사실', '성경 오류', '성경은 사실',
+      '성경을 믿'),
+     ('무오', '영감', '계시')),
+    (('진화', '창조와 과학', '과학과 신앙'),
+     ('창조', '진화')),
+    (('성령이 뭐', '성령님은 누구', '성령은 누구', '성령이 누구'),
+     ('성령', '삼위일체')),
+    (('용서받', '죄 용서', '용서해 주'),
+     ('회개', '용서', '사죄')),
+    (('예수님 부활', '예수님의 부활', '죽은 사람 다시', '다시 살아나'),
+     ('부활', '예수')),
+    (('다시 오시', '다시 오실', '세상 끝', '재림', '종말'),
+     ('재림', '종말')),
+    (('행위로 구원', '믿음만', '믿음으로만', '선행으로'),
+     ('칭의', '믿음', '행위', '은혜')),
+    (('하나님이 사람', '사람이 되신', '인간이 되신'),
+     ('성육신', '인성', '신성')),
+    (('죄가 뭐', '죄란', '죄는 뭐', '원죄'),
+     ('죄', '원죄', '타락')),
+    (('은혜가 뭐', '은혜란', '은혜는 뭐'),
+     ('은혜', '구원')),
+)
+
+
+def concept_concepts(q):
+    """일상·심오한 질문 표현을 신학 개념어로 바꾼다 (v17)."""
+    text = q or ''
+    concepts = []
+    for triggers, mapped in CONCEPT_TOPICS:
+        if any(t in text for t in triggers):
+            for c in mapped:
+                if c not in concepts:
+                    concepts.append(c)
+    return concepts
+
+
 def detect_intent(q):
     """질문 의도 구분 (v13, v16 실천 강화): 개념/본문/실천/비교."""
     text = q or ''
@@ -322,6 +385,8 @@ def detect_intent(q):
     if any(k in text for k in ('어디에 나와', '어디서 나와', '몇 장', '몇 절',
                                 '성경 구절', '성경구절', '본문', '어느 책')):
         return 'bible'
+    if concept_concepts(text):
+        return 'concept'
     if any(k in text for k in PRACTICE_PATTERNS):
         return 'practice'
     # 생활 주제 표현이 있고 허용 여부를 묻는 형태면 실천으로 본다.
@@ -588,6 +653,25 @@ class Searcher:
                     concepts, limit, concepts,
                     query_is_heresy_topic(q),
                     match_expr=match_expr, concepts=concepts)
+                with self._cache_lock:
+                    self._cache[key] = (results, total)
+                    while len(self._cache) > 200:
+                        self._cache.popitem(last=False)
+                return results, concepts, total
+        # v17: 일상·심오한 표현은 개념어로 바꿔 OR 검색한다.
+        concepts = concept_concepts(q)
+        if concepts:
+            key = ('concept:' + ' '.join(concepts), limit)
+            with self._cache_lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    return hit[0], concepts, hit[1]
+            match_expr = ' OR '.join(f'"{c}"' for c in concepts)
+            results, total = self._run(
+                concepts, limit, concepts, query_is_heresy_topic(q),
+                match_expr=match_expr, concepts=concepts)
+            if results:
                 with self._cache_lock:
                     self._cache[key] = (results, total)
                     while len(self._cache) > 200:

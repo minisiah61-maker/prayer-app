@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI 설명 답변 모듈 (v16, 표준 라이브러리만 사용).
+"""AI 설명 답변 모듈 (v17, 표준 라이브러리만 사용).
 
 검색된 자료 문단만 근거로 개념 설명을 만든다.
 - 실패해도 조용히 사라지지 않는다. 항상 status와 한국어 message를 돌려준다.
@@ -230,7 +230,7 @@ def call_gemini(cfg, prompt):
                 'generationConfig': {'temperature': 0.2,
                                      'maxOutputTokens': 2400},
             }, {'x-goog-api-key': key,
-                'User-Agent': 'chungmu-chatbot/16'},
+                'User-Agent': 'chungmu-chatbot/17'},
                 timeout=max(5, min(35, int(remaining))))
         except urllib.error.HTTPError as e:
             if e.code in (404, 429, 500, 502, 503, 504):
