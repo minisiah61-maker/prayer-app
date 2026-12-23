@@ -1,23 +1,26 @@
 # -*- coding: utf-8 -*-
 """충무교회 챗봇 자동 업데이트.
 
-GitHub 공개 저장소에서 최신 server.py, search_core.py, update.py, version.txt를
+GitHub 공개 저장소에서 최신 코드 파일과 테스트 공유 파일을
 내려받아 교체한다. index 폴더와 config.json(PIN)은 건드리지 않는다.
 내려받기나 검증에 실패하면 기존 파일을 그대로 둔다.
 """
 import os
 import shutil
 import sys
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 RAW = "https://raw.githubusercontent.com/minisiah61-maker/prayer-app/main/chatbot-update/"
-FILES = ["server.py", "search_core.py", "update.py"]
+FILES = ["server.py", "search_core.py", "update.py",
+         "share.py", "share_stop.py",
+         "테스트_공유_시작.bat", "테스트_공유_종료.bat"]
 
 
 def fetch(name):
-    req = urllib.request.Request(RAW + name, headers={"User-Agent": "chungmu-chatbot-updater"})
+    req = urllib.request.Request(RAW + urllib.parse.quote(name), headers={"User-Agent": "chungmu-chatbot-updater"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read()
 
@@ -49,7 +52,10 @@ def main():
     try:
         for name in FILES:
             data = fetch(name)
-            compile(data.decode("utf-8"), name, "exec")  # 문법 검증
+            if name.endswith(".py"):
+                compile(data.decode("utf-8"), name, "exec")  # 문법 검증
+            elif not data:
+                raise IOError(name + " 파일이 비어 있습니다.")
             downloaded[name] = data
     except Exception as e:
         print("파일을 내려받지 못했습니다. 기존 파일은 그대로입니다. (오류:", e, ")")
