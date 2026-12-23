@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""AI 설명 답변 모듈 (v11 후보, 표준 라이브러리만 사용).
+"""AI 설명 답변 모듈 (v12, 표준 라이브러리만 사용).
 
 검색된 자료 문단만 근거로 개념 설명을 만든다.
-- API 키가 없으면 None을 돌려주고, 서버는 기존 검색 결과만 보여준다.
-- 무료 한도 초과(429)·오류 시에도 None -> 검색 결과만 표시 (유료 자동 전환 없음).
-- 근거 문단이 부족하면 AI를 부르지 않고 "자료에서 확인되지 않습니다"를 돌려준다.
-
-config.json 설정 예:
-{
-  "ai_provider": "gemini",            // "gemini" | "workers" | "" (끄기)
-  "gemini_api_key": "",
-  "gemini_model": "gemini-3.8-flash",
-  "cloudflare_account_id": "",
-  "cloudflare_api_token": "",
-  "workers_ai_model": "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
-}
-키는 사용자가 직접 발급받아 넣는다. 코드·저장소에 키를 넣지 않는다.
+- 실패해도 조용히 사라지지 않는다. 항상 status와 한국어 message를 돌려준다.
+  status: ok(설명 있음) / not_found(근거 부족) / disabled(키·설정 없음)
+          / error(호출 오류·한도 초과 등)
+- API 키 값은 화면·로그 어디에도 표시하지 않는다.
+- 무료 한도 초과(429)·오류 시 유료로 자동 전환하지 않는다.
 """
 import json
+import sys
 import urllib.error
 import urllib.request
 
 NOT_FOUND = '자료에서 확인되지 않습니다.'
 MAX_PASSAGES = 5
 MAX_PASSAGE_CHARS = 900
-MIN_TOTAL_CHARS = 200  # 근거가 이보다 적으면 AI를 부르지 않는다
+MIN_TOTAL_CHARS = 200
+DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite'
 
 SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규칙을 반드시 지켜라.
 
@@ -41,8 +35,39 @@ SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규
 8. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라."""
 
 
+class ExplainError(Exception):
+    def __init__(self, message, status='error', detail=''):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.detail = detail
+
+
+def _clean_secret(value):
+    text = str(value or '').strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    return ''.join(text.split())
+
+
+def _log(message):
+    try:
+        sys.stderr.write('[AI 설명] ' + message + '\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def ai_status(cfg):
+    provider = str(cfg.get('ai_provider') or '').strip().lower()
+    has_key = bool(_clean_secret(cfg.get('gemini_api_key')))
+    if not provider and has_key:
+        provider = 'gemini'
+    return {'provider': provider or '(없음)', 'has_gemini_key': has_key,
+            'model': str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL)}
+
+
 def build_prompt(question, results):
-    """질문과 검색 결과로 AI 입력 프롬프트를 만든다. 근거 부족 시 None."""
     passages = []
     total = 0
     for i, r in enumerate(results[:MAX_PASSAGES], 1):
@@ -66,7 +91,7 @@ def build_prompt(question, results):
     return '\n'.join(lines), sources
 
 
-def _post_json(url, payload, headers, timeout=30):
+def _post_json(url, payload, headers, timeout=45):
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode('utf-8'),
         headers={'Content-Type': 'application/json', **headers}, method='POST')
@@ -74,17 +99,45 @@ def _post_json(url, payload, headers, timeout=30):
         return json.loads(resp.read().decode('utf-8'))
 
 
+def _http_error_message(code, provider_name):
+    if code == 429:
+        return (f'AI 무료 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요. '
+                f'({provider_name} 오류 429)')
+    if code in (400, 401, 403):
+        return (f'AI 키가 올바르지 않거나 사용 권한이 없습니다. '
+                f'config.json의 키를 확인해 주세요. ({provider_name} 오류 {code})')
+    if code == 404:
+        return f'AI 모델을 찾을 수 없습니다. ({provider_name} 오류 404)'
+    if code >= 500:
+        return f'AI 서버 오류입니다. 잠시 뒤 다시 시도해 주세요. ({provider_name} 오류 {code})'
+    return f'AI 호출에 실패했습니다. ({provider_name} 오류 {code})'
+
+
+def _raise_for_http(e, provider_name):
+    detail = ''
+    try:
+        body = e.read().decode('utf-8', 'replace')[:500]
+        parsed = json.loads(body)
+        err = parsed.get('error') or {}
+        detail = str(err.get('status') or err.get('message') or '')[:200]
+    except Exception:
+        pass
+    raise ExplainError(_http_error_message(e.code, provider_name),
+                       detail=f'HTTP {e.code} {detail}'.strip())
+
+
 def call_gemini(cfg, prompt):
-    key = str(cfg.get('gemini_api_key') or '').strip()
+    key = _clean_secret(cfg.get('gemini_api_key'))
     if not key:
-        return None
-    model = str(cfg.get('gemini_model') or 'gemini-3.8-flash').strip()
+        raise ExplainError(
+            'AI 설명이 꺼져 있습니다. config.json에 gemini_api_key가 없습니다.',
+            status='disabled')
+    model = str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL).strip()
     # AQ. 형식(새 인증 키)과 AIza 형식 모두 x-goog-api-key 헤더로 보낸다.
-    # 주소(?key=) 방식은 AQ. 키에서 거부될 수 있어 쓰지 않는다.
     models = [model]
-    if model != 'gemini-3.5-flash-lite':
-        models.append('gemini-3.5-flash-lite')  # 무료 한도·모델 문제 시 예비
-    data = None
+    if model != FALLBACK_GEMINI_MODEL:
+        models.append(FALLBACK_GEMINI_MODEL)
+    last_error = None
     for m in models:
         url = (f'https://generativelanguage.googleapis.com/v1beta/models/'
                f'{m}:generateContent')
@@ -94,48 +147,92 @@ def call_gemini(cfg, prompt):
                 'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
                 'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 1200},
             }, {'x-goog-api-key': key})
-            break
         except urllib.error.HTTPError as e:
-            if e.code in (400, 403, 404, 429) and m != models[-1]:
-                continue  # 예비 모델로 한 번만 더 시도 (유료 전환 아님)
-            raise
-    parts = (data.get('candidates') or [{}])[0].get('content', {}).get('parts', [])
-    text = ''.join(p.get('text', '') for p in parts).strip()
-    return text or None
+            if e.code in (404, 429) or e.code >= 500:
+                try:
+                    _raise_for_http(e, 'Gemini')
+                except ExplainError as err:
+                    last_error = err
+                _log(f'모델 {m} 호출 실패({last_error.detail}), '
+                     f'{"예비 모델로 재시도" if m != models[-1] else "종료"}')
+                continue
+            _raise_for_http(e, 'Gemini')
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ExplainError(
+                'AI 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.',
+                detail=type(e).__name__)
+        candidates = data.get('candidates') or []
+        parts = (candidates[0].get('content', {}).get('parts', [])
+                 if candidates else [])
+        text = ''.join(p.get('text', '') for p in parts).strip()
+        if text:
+            return text
+        finish = candidates[0].get('finishReason', '') if candidates else ''
+        raise ExplainError(
+            'AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.',
+            detail=f'finishReason={finish}' if finish else '빈 응답')
+    if last_error:
+        raise last_error
+    raise ExplainError('AI 호출에 실패했습니다.')
 
 
 def call_workers(cfg, prompt):
-    account = str(cfg.get('cloudflare_account_id') or '').strip()
-    token = str(cfg.get('cloudflare_api_token') or '').strip()
+    account = _clean_secret(cfg.get('cloudflare_account_id'))
+    token = _clean_secret(cfg.get('cloudflare_api_token'))
     if not account or not token:
-        return None
+        raise ExplainError(
+            'AI 설명이 꺼져 있습니다. Cloudflare 계정 정보가 없습니다.',
+            status='disabled')
     model = str(cfg.get('workers_ai_model')
                 or '@cf/meta/llama-3.1-8b-instruct-fp8-fast').strip()
     url = f'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}'
-    data = _post_json(url, {
-        'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
-                     {'role': 'user', 'content': prompt}],
-        'temperature': 0.2, 'max_tokens': 1200,
-    }, {'Authorization': f'Bearer {token}'})
+    try:
+        data = _post_json(url, {
+            'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
+                         {'role': 'user', 'content': prompt}],
+            'temperature': 0.2, 'max_tokens': 1200,
+        }, {'Authorization': f'Bearer {token}'})
+    except urllib.error.HTTPError as e:
+        _raise_for_http(e, 'Workers AI')
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise ExplainError(
+            'AI 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.',
+            detail=type(e).__name__)
     text = str((data.get('result') or {}).get('response') or '').strip()
-    return text or None
+    if not text:
+        raise ExplainError('AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.')
+    return text
 
 
 def explain(cfg, question, results):
-    """설명 답변 dict 또는 None(키 없음·한도 초과·오류 -> 검색 결과만 표시)."""
+    """항상 dict를 돌려준다. 실패 사유는 message에 한국어로 담긴다."""
     provider = str(cfg.get('ai_provider') or '').strip().lower()
-    if not provider and str(cfg.get('gemini_api_key') or '').strip():
-        provider = 'gemini'  # 키만 넣어도 동작하게 (구버전 config 호환)
+    if not provider and _clean_secret(cfg.get('gemini_api_key')):
+        provider = 'gemini'
     if provider not in ('gemini', 'workers'):
-        return None
+        msg = ('AI 설명이 꺼져 있습니다. config.json에 '
+               'ai_provider와 gemini_api_key를 넣어 주세요.')
+        _log(msg)
+        return {'status': 'disabled', 'text': '', 'message': msg,
+                'sources': [], 'provider': provider}
     prompt, sources = build_prompt(question, results)
     if prompt is None:
-        return {'text': NOT_FOUND, 'sources': [], 'provider': provider}
+        _log('근거 문단이 부족해 AI를 부르지 않았습니다.')
+        return {'status': 'not_found', 'text': NOT_FOUND,
+                'message': '근거 자료가 부족해 설명을 만들지 못했습니다.',
+                'sources': [], 'provider': provider}
     try:
         text = call_gemini(cfg, prompt) if provider == 'gemini' \
             else call_workers(cfg, prompt)
-    except Exception:
-        return None  # 429 한도 초과 포함: 유료 전환 없이 검색 결과만
-    if not text:
-        return None
-    return {'text': text, 'sources': sources, 'provider': provider}
+    except ExplainError as e:
+        _log(f'설명 실패: {e.message}' + (f' ({e.detail})' if e.detail else ''))
+        return {'status': e.status, 'text': '', 'message': e.message,
+                'sources': sources, 'provider': provider}
+    except Exception as e:
+        msg = 'AI 설명을 만드는 중 오류가 생겼습니다. 아래 근거 자료를 확인해 주세요.'
+        _log(f'설명 실패: {msg} ({type(e).__name__})')
+        return {'status': 'error', 'text': '', 'message': msg,
+                'sources': sources, 'provider': provider}
+    _log(f'설명 생성 완료 ({provider}, {len(text)}자)')
+    return {'status': 'ok', 'text': text, 'message': '',
+            'sources': sources, 'provider': provider}

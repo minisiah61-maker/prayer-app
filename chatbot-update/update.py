@@ -81,10 +81,13 @@ def main():
         print("기존 파일은 그대로입니다. (오류:", e, ")")
         return 1
     print("최신 버전:", new_version)
-    if new_version == local_version():
+    missing = [n for n in FILES if not os.path.exists(os.path.join(BASE, n))]
+    if new_version == local_version() and not missing:
         ensure_share_bats()
         print("이미 최신 버전입니다. 바꿀 것이 없습니다.")
         return 0
+    if missing:
+        print("빠진 파일을 복구합니다:", ", ".join(missing))
 
     # 먼저 전부 내려받아 검증한다. 하나라도 실패하면 아무것도 바꾸지 않는다.
     downloaded = {}
@@ -122,6 +125,16 @@ def main():
         f.write(new_version + "\n")
 
     ensure_share_bats()
+    # 업데이트 프로그램 자체가 바뀌었으면 새 프로그램으로 한 번 더 실행해
+    # 새로 추가된 파일까지 확실히 받아온다 (무한 반복 방지 표시 사용).
+    if os.environ.get("CHATBOT_UPDATER_REEXEC") != new_version:
+        env = dict(os.environ, CHATBOT_UPDATER_REEXEC=new_version)
+        print("새 업데이트 프로그램으로 한 번 더 확인합니다...")
+        r = subprocess.run([sys.executable, os.path.join(BASE, "update.py")],
+                           env=env)
+        if r.returncode != 0:
+            print("추가 확인에서 문제가 생겼습니다. 업데이트.bat를 다시 눌러 주세요.")
+            return r.returncode
     print()
     print("업데이트 완료:", new_version)
     print("이전 파일 백업 위치: backup\\" + stamp)

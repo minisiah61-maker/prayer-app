@@ -11,11 +11,236 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from search_core import Searcher  # noqa: E402
-try:
-    from explain import explain  # noqa: E402
-except ImportError:  # explain.py가 아직 없으면 검색만 동작
-    def explain(cfg, q, results):
-        return None
+import urllib.error, urllib.request  # noqa: E402
+
+# --- AI 설명 기능 내장 (v12) ---
+# 구버전 업데이트 프로그램은 explain.py를 받아오지 않으므로, 설명 코드를
+# server.py 안에 넣어 업데이트 한 번으로 반드시 동작하게 한다.
+# explain.py 파일도 같은 내용으로 함께 배포한다.
+NOT_FOUND = '자료에서 확인되지 않습니다.'
+MAX_PASSAGES = 5
+MAX_PASSAGE_CHARS = 900
+MIN_TOTAL_CHARS = 200
+DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite'
+
+SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규칙을 반드시 지켜라.
+
+1. 오직 [자료]에 주어진 문단만 근거로 답하라. 자료에 없는 내용은 네 지식으로 보충하지 마라.
+2. 자료만으로 질문에 답할 수 없으면 다른 말 없이 정확히 이렇게만 답하라: 자료에서 확인되지 않습니다.
+3. 답변 구조는 다음 순서를 기본으로 하라. 해당 내용이 자료에 없으면 그 항목은 생략하라.
+   - 개념 정의: 질문한 개념이 무엇인지 한두 문장으로
+   - 성경 근거: 자료에 나온 성경 구절과 그 의미
+   - 핵심 내용: 자료가 말하는 핵심을 2~4개 항목으로
+4. 각 문단이나 항목 끝에 근거 자료 번호를 [1], [2]처럼 표시하라.
+5. 자료끼리 견해가 다르면 한쪽으로 단정하지 말고, 자료마다 어떻게 말하는지 구분해 밝혀라.
+6. 한국어로, 성도가 이해하기 쉽게 쓰되 신학 용어는 자료의 표현을 그대로 쓰라.
+7. 자료 문장을 길게 그대로 베끼지 말고 요약하라. 직접 인용은 짧게만 하라.
+8. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라."""
+
+
+class ExplainError(Exception):
+    def __init__(self, message, status='error', detail=''):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.detail = detail
+
+
+def _clean_secret(value):
+    text = str(value or '').strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    return ''.join(text.split())
+
+
+def _log(message):
+    try:
+        sys.stderr.write('[AI 설명] ' + message + '\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def ai_status(cfg):
+    provider = str(cfg.get('ai_provider') or '').strip().lower()
+    has_key = bool(_clean_secret(cfg.get('gemini_api_key')))
+    if not provider and has_key:
+        provider = 'gemini'
+    return {'provider': provider or '(없음)', 'has_gemini_key': has_key,
+            'model': str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL)}
+
+
+def build_prompt(question, results):
+    passages = []
+    total = 0
+    for i, r in enumerate(results[:MAX_PASSAGES], 1):
+        text = (r.get('preview') or '').strip()
+        for extra in (r.get('more') or [])[:1]:
+            text = (text + ' ' + extra.strip()).strip()
+        text = text[:MAX_PASSAGE_CHARS]
+        if len(text) < 50:
+            continue
+        passages.append((i, r.get('title', ''), text))
+        total += len(text)
+    if not passages or total < MIN_TOTAL_CHARS:
+        return None, []
+    lines = [f'[질문] {question}', '', '[자료]']
+    for i, title, text in passages:
+        lines.append(f'[{i}] 출처: {title}')
+        lines.append(text)
+        lines.append('')
+    lines.append('[지시] 위 자료만 근거로, 규칙에 따라 한국어로 설명하라.')
+    sources = [{'n': i, 'title': title} for i, title, _ in passages]
+    return '\n'.join(lines), sources
+
+
+def _post_json(url, payload, headers, timeout=45):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json', **headers}, method='POST')
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _http_error_message(code, provider_name):
+    if code == 429:
+        return (f'AI 무료 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요. '
+                f'({provider_name} 오류 429)')
+    if code in (400, 401, 403):
+        return (f'AI 키가 올바르지 않거나 사용 권한이 없습니다. '
+                f'config.json의 키를 확인해 주세요. ({provider_name} 오류 {code})')
+    if code == 404:
+        return f'AI 모델을 찾을 수 없습니다. ({provider_name} 오류 404)'
+    if code >= 500:
+        return f'AI 서버 오류입니다. 잠시 뒤 다시 시도해 주세요. ({provider_name} 오류 {code})'
+    return f'AI 호출에 실패했습니다. ({provider_name} 오류 {code})'
+
+
+def _raise_for_http(e, provider_name):
+    detail = ''
+    try:
+        body = e.read().decode('utf-8', 'replace')[:500]
+        parsed = json.loads(body)
+        err = parsed.get('error') or {}
+        detail = str(err.get('status') or err.get('message') or '')[:200]
+    except Exception:
+        pass
+    raise ExplainError(_http_error_message(e.code, provider_name),
+                       detail=f'HTTP {e.code} {detail}'.strip())
+
+
+def call_gemini(cfg, prompt):
+    key = _clean_secret(cfg.get('gemini_api_key'))
+    if not key:
+        raise ExplainError(
+            'AI 설명이 꺼져 있습니다. config.json에 gemini_api_key가 없습니다.',
+            status='disabled')
+    model = str(cfg.get('gemini_model') or DEFAULT_GEMINI_MODEL).strip()
+    # AQ. 형식(새 인증 키)과 AIza 형식 모두 x-goog-api-key 헤더로 보낸다.
+    models = [model]
+    if model != FALLBACK_GEMINI_MODEL:
+        models.append(FALLBACK_GEMINI_MODEL)
+    last_error = None
+    for m in models:
+        url = (f'https://generativelanguage.googleapis.com/v1beta/models/'
+               f'{m}:generateContent')
+        try:
+            data = _post_json(url, {
+                'systemInstruction': {'parts': [{'text': SYSTEM_PROMPT}]},
+                'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+                'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 1200},
+            }, {'x-goog-api-key': key})
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 429) or e.code >= 500:
+                try:
+                    _raise_for_http(e, 'Gemini')
+                except ExplainError as err:
+                    last_error = err
+                _log(f'모델 {m} 호출 실패({last_error.detail}), '
+                     f'{"예비 모델로 재시도" if m != models[-1] else "종료"}')
+                continue
+            _raise_for_http(e, 'Gemini')
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ExplainError(
+                'AI 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.',
+                detail=type(e).__name__)
+        candidates = data.get('candidates') or []
+        parts = (candidates[0].get('content', {}).get('parts', [])
+                 if candidates else [])
+        text = ''.join(p.get('text', '') for p in parts).strip()
+        if text:
+            return text
+        finish = candidates[0].get('finishReason', '') if candidates else ''
+        raise ExplainError(
+            'AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.',
+            detail=f'finishReason={finish}' if finish else '빈 응답')
+    if last_error:
+        raise last_error
+    raise ExplainError('AI 호출에 실패했습니다.')
+
+
+def call_workers(cfg, prompt):
+    account = _clean_secret(cfg.get('cloudflare_account_id'))
+    token = _clean_secret(cfg.get('cloudflare_api_token'))
+    if not account or not token:
+        raise ExplainError(
+            'AI 설명이 꺼져 있습니다. Cloudflare 계정 정보가 없습니다.',
+            status='disabled')
+    model = str(cfg.get('workers_ai_model')
+                or '@cf/meta/llama-3.1-8b-instruct-fp8-fast').strip()
+    url = f'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}'
+    try:
+        data = _post_json(url, {
+            'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
+                         {'role': 'user', 'content': prompt}],
+            'temperature': 0.2, 'max_tokens': 1200,
+        }, {'Authorization': f'Bearer {token}'})
+    except urllib.error.HTTPError as e:
+        _raise_for_http(e, 'Workers AI')
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise ExplainError(
+            'AI 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.',
+            detail=type(e).__name__)
+    text = str((data.get('result') or {}).get('response') or '').strip()
+    if not text:
+        raise ExplainError('AI가 빈 응답을 돌려줬습니다. 다시 시도해 주세요.')
+    return text
+
+
+def explain(cfg, question, results):
+    """항상 dict를 돌려준다. 실패 사유는 message에 한국어로 담긴다."""
+    provider = str(cfg.get('ai_provider') or '').strip().lower()
+    if not provider and _clean_secret(cfg.get('gemini_api_key')):
+        provider = 'gemini'
+    if provider not in ('gemini', 'workers'):
+        msg = ('AI 설명이 꺼져 있습니다. config.json에 '
+               'ai_provider와 gemini_api_key를 넣어 주세요.')
+        _log(msg)
+        return {'status': 'disabled', 'text': '', 'message': msg,
+                'sources': [], 'provider': provider}
+    prompt, sources = build_prompt(question, results)
+    if prompt is None:
+        _log('근거 문단이 부족해 AI를 부르지 않았습니다.')
+        return {'status': 'not_found', 'text': NOT_FOUND,
+                'message': '근거 자료가 부족해 설명을 만들지 못했습니다.',
+                'sources': [], 'provider': provider}
+    try:
+        text = call_gemini(cfg, prompt) if provider == 'gemini' \
+            else call_workers(cfg, prompt)
+    except ExplainError as e:
+        _log(f'설명 실패: {e.message}' + (f' ({e.detail})' if e.detail else ''))
+        return {'status': e.status, 'text': '', 'message': e.message,
+                'sources': sources, 'provider': provider}
+    except Exception as e:
+        msg = 'AI 설명을 만드는 중 오류가 생겼습니다. 아래 근거 자료를 확인해 주세요.'
+        _log(f'설명 실패: {msg} ({type(e).__name__})')
+        return {'status': 'error', 'text': '', 'message': msg,
+                'sources': sources, 'provider': provider}
+    _log(f'설명 생성 완료 ({provider}, {len(text)}자)')
+    return {'status': 'ok', 'text': text, 'message': '',
+            'sources': sources, 'provider': provider}
+
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(BASE, 'config.json'), encoding='utf-8') as fh:
@@ -33,7 +258,7 @@ SEARCHER = Searcher(INDEX_DIR)
 
 PAGE = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>충무교회 챗봇 (테스트 v11)</title>
+<title>충무교회 챗봇 (테스트 v12)</title>
 <style>
 :root{--ink:#243447;--muted:#6b7a8d;--teal:#1f7a72;--teal-d:#155e57;--bg:#f3f6f5;--card:#fff;--line:#dde6e3;--gold:#c9a45c}
 *{box-sizing:border-box}body{font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif;background:var(--bg);color:var(--ink);margin:0;line-height:1.65}
@@ -93,7 +318,7 @@ ol.struct{margin:6px 0;padding-left:22px}ol.struct li{margin:4px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 @media(max-width:560px){header h1{font-size:25px}.row{flex-direction:column}#pin,#q,.go{width:100%}}
 </style></head><body><div class="wrap">
-<header><div class="church">CHUNGMU CHURCH · 테스트 v11</div><h1>충무교회 챗봇</h1>
+<header><div class="church">CHUNGMU CHURCH · 테스트 v12</div><h1>충무교회 챗봇</h1>
 <p>복음으로 사람을 살리고 키우고 고치는 생명공동체</p>
 <div class="flow"><span class="step">질문하기</span><span class="arrow">→</span><span class="step">자료에서 찾기</span><span class="arrow">→</span><span class="step">출처와 함께 확인</span></div></header>
 <h2>자주 묻는 질문</h2><p class="sub">질문을 한 번 누르면 답이 펼쳐지고, 다시 누르면 접힙니다.</p><div id="faq"></div>
@@ -103,7 +328,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;margin-top:36px}
 <input id="q" placeholder="궁금한 내용을 입력하세요 (예: 성육신)">
 <button class="go" onclick="go()">검색</button></div></div>
 <div id="out"></div>
-<footer>충무교회 챗봇 테스트 v11 · 답변은 교회 자료를 근거로 합니다</footer>
+<footer>충무교회 챗봇 테스트 v12 · 답변은 교회 자료를 근거로 합니다</footer>
 </div>
 <script>
 function esc(t){var d=document.createElement('div');d.textContent=t==null?'':String(t);return d.innerHTML;}
@@ -141,15 +366,16 @@ btn.textContent=open?'접기 ▴':'더 보기 ▾';
 btn.setAttribute('aria-expanded',open?'true':'false');}
 document.getElementById('q').addEventListener('keydown',e=>{if(e.key==='Enter')go();});
 function go(){const out=document.getElementById('out');
-out.innerHTML='<div class="loading"><div class="spinner"></div>자료에서 찾고 있습니다...</div>';
+out.innerHTML='<div class="loading"><div class="spinner"></div>자료에서 찾고 설명을 만들고 있습니다. 조금 걸릴 수 있습니다...</div>';
 fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({q:document.getElementById('q').value,pin:document.getElementById('pin').value})})
 .then(async r=>{const d=await r.json();
 if(!r.ok){out.innerHTML='<div class="notice">'+esc(d.error)+'</div>';return;}
 if(!d.results.length){out.innerHTML='<div class="notice">자료에서 확인되지 않습니다. 다른 표현으로 다시 검색해 보세요.</div>';return;}
 var ex='';
-if(d.explanation){ex='<div class="explain"><h3>자료를 근거로 한 설명</h3><div class="body">'+esc(d.explanation.text)+'</div>'+
+if(d.explanation&&d.explanation.text){ex='<div class="explain"><h3>자료를 근거로 한 설명</h3><div class="body">'+esc(d.explanation.text)+'</div>'+
 (d.explanation.sources&&d.explanation.sources.length?'<div class="keyinfo">'+d.explanation.sources.map(function(s){return '<span>['+s.n+'] '+esc(s.title)+'</span>';}).join('')+'</div>':'')+'</div>';}
+else if(d.explanation&&d.explanation.message){ex='<div class="notice"><b>설명 안내:</b> '+esc(d.explanation.message)+'</div>';}
 out.innerHTML=ex+'<p class="sub">근거 자료 '+d.results.length+'건 · 핵심어: '+esc((d.terms||[]).join(', '))+'</p>'+
 d.results.map((x,i)=>{var c=srcColor(x.title);
 var more=(x.more&&x.more.length)?x.more:[];
@@ -246,6 +472,11 @@ def _ensure_share_bats():
 
 
 if __name__ == '__main__':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+    except Exception:
+        pass
     _ensure_share_bats()
     with open(os.path.join(BASE, 'chatbot.pid'), 'w', encoding='utf-8') as fh:
         fh.write(str(os.getpid()))
@@ -255,6 +486,13 @@ if __name__ == '__main__':
                if not os.path.exists(os.path.join(INDEX_DIR, f'shard-{i}.db'))]
     print(f'충무교회 챗봇 서버 시작: http://localhost:{PORT}')
     print(f'인덱스 폴더: {INDEX_DIR}')
+    _ai = ai_status(CFG)
+    print(f"AI 설명: provider={_ai['provider']}, "
+          f"Gemini 키 {'있음' if _ai['has_gemini_key'] else '없음'}, "
+          f"모델={_ai['model']}")
+    if not _ai['has_gemini_key'] and _ai['provider'] == 'gemini':
+        print('경고: gemini_api_key가 비어 있어 설명이 나오지 않습니다. '
+              'config.json을 확인하세요.')
     if missing:
         print(f'경고: 인덱스 파일이 없습니다: {missing} (FAQ는 동작, 검색은 오류)')
         print('인덱스_만들기.bat을 실행해 원본 MD 자료에서 인덱스를 만드세요.')
