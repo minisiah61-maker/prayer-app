@@ -37,6 +37,31 @@ def fetch(name):
         return r.read()
 
 
+
+SHARE_BAT = ("@echo off\r\ncd /d %~dp0\r\n"
+             "if not exist python\\python.exe (\r\n"
+             "  echo [ERROR] python\\python.exe not found. "
+             "Please check the chatbot folder.\r\n"
+             "  pause\r\n  exit /b\r\n)\r\n"
+             "python\\python.exe update.py {arg}\r\necho.\r\npause\r\n")
+
+
+def ensure_share_bats():
+    """테스트 공유 배치파일을 최신 껍데기로 다시 쓴다.
+
+    구버전 업데이트 프로그램은 공유 배치파일을 받아오지 않으므로,
+    업데이트할 때 여기서 직접 써 줘야 옛 파일이 남지 않는다.
+    """
+    for name, arg in [("테스트_공유_시작.bat", "share"),
+                      ("테스트_공유_종료.bat", "share-stop")]:
+        try:
+            with open(os.path.join(BASE, name), "w", encoding="ascii",
+                      newline="") as f:
+                f.write(SHARE_BAT.format(arg=arg))
+        except OSError:
+            pass
+
+
 def local_version():
     try:
         with open(os.path.join(BASE, "version.txt"), encoding="utf-8") as f:
@@ -56,6 +81,7 @@ def main():
         return 1
     print("최신 버전:", new_version)
     if new_version == local_version():
+        ensure_share_bats()
         print("이미 최신 버전입니다. 바꿀 것이 없습니다.")
         return 0
 
@@ -94,6 +120,7 @@ def main():
     with open(os.path.join(BASE, "version.txt"), "w", encoding="utf-8") as f:
         f.write(new_version + "\n")
 
+    ensure_share_bats()
     print()
     print("업데이트 완료:", new_version)
     print("이전 파일 백업 위치: backup\\" + stamp)
