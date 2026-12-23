@@ -209,7 +209,31 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write('%s - %s\n' % (self.address_string(), fmt % args))
 
 
+
+def _ensure_share_bats():
+    """테스트 공유 배치파일을 최신 껍데기로 다시 쓴다.
+
+    구버전 업데이트 프로그램은 공유 배치파일을 받아오지 않으므로,
+    서버 시작 때 여기서 직접 써 줘야 옛 파일이 남지 않는다.
+    """
+    tmpl = ("@echo off\r\ncd /d %~dp0\r\n"
+            "if not exist python\\python.exe (\r\n"
+            "  echo [ERROR] python\\python.exe not found. "
+            "Please check the chatbot folder.\r\n"
+            "  pause\r\n  exit /b\r\n)\r\n"
+            "python\\python.exe update.py {arg}\r\necho.\r\npause\r\n")
+    for name, arg in [('테스트_공유_시작.bat', 'share'),
+                      ('테스트_공유_종료.bat', 'share-stop')]:
+        try:
+            with open(os.path.join(BASE, name), 'w', encoding='ascii',
+                      newline='') as fh:
+                fh.write(tmpl.format(arg=arg))
+        except OSError:
+            pass
+
+
 if __name__ == '__main__':
+    _ensure_share_bats()
     with open(os.path.join(BASE, 'chatbot.pid'), 'w', encoding='utf-8') as fh:
         fh.write(str(os.getpid()))
     if PIN == '1234':
