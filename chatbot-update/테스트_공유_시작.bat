@@ -5,6 +5,6 @@ if not exist python\python.exe (
   pause
   exit /b
 )
-python\python.exe share.py
+python\python.exe update.py share
 echo.
 pause
