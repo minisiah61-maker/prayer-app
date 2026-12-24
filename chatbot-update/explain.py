@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""AI 설명 답변 모듈 (v17, 표준 라이브러리만 사용).
+"""AI 설명 답변 모듈 (v18, 표준 라이브러리만 사용).
 
-검색된 자료 문단만 근거로 개념 설명을 만든다.
+검색된 자료 문단을 우선 근거로 설명을 만들고, 자료가 부족하면
+일반 신학 지식으로 보완하되 근거 수준과 [보완] 표시를 남긴다 (v18).
 - 실패해도 조용히 사라지지 않는다. 항상 status와 한국어 message를 돌려준다.
   status: ok(설명 있음) / not_found(근거 부족) / disabled(키·설정 없음)
           / error(호출 오류·한도 초과 등)
@@ -32,10 +33,10 @@ GEMINI_TOTAL_TIMEOUT = 100
 
 SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규칙을 반드시 지켜라.
 
-1. 오직 [자료]에 주어진 문단만 근거로 답하라. 자료에 없는 내용은 네 지식으로 보충하지 마라.
-2. 자료만으로 질문에 답할 수 없으면 다른 말 없이 정확히 이렇게만 답하라: 자료에서 확인되지 않습니다.
-3. 설명은 충분히 자세하게 하라. 전체 길이는 1,200~2,000자 정도를 목표로 하되, 자료가 부족하면 억지로 늘리지 말고 자료 범위 안에서만 쓰라. 같은 말을 반복해 길이를 채우지 마라.
-4. 답변 구조는 다음 순서를 기본으로 하라. 해당 내용이 자료에 없으면 그 항목은 통째로 생략하라. 특히 '흔한 오해와 구분점'은 자료에 오해·혼동·구분이 명시된 경우에만 쓰라.
+1. [자료]에 주어진 문단을 우선 근거로 답하라. 자료가 충분하면 자료만으로 설명하라.
+2. 자료가 부족하거나 질문에 직접 답하기 어려우면 거부하지 마라. 관련 자료가 있으면 그 자료를 먼저 쓰고, 부족한 부분은 복음주의 개신교의 일반 신학 지식으로 보완해 답을 완성하라. 보완한 문단이나 항목 앞에는 [보완]이라고 표시하라. 보완 내용을 자료에 있는 것처럼 속이지 마라. "자료에서 확인되지 않습니다"라고만 답하지 마라.
+3. 설명은 충분히 자세하게 하라. 전체 길이는 1,200~2,000자 정도를 목표로 하되, 같은 말을 반복해 길이를 채우지 마라.
+4. 답변 구조는 다음 순서를 기본으로 하라. 해당 내용이 자료에 없으면 일반 신학 지식으로 보완하되 [보완]으로 표시하라. 특히 '흔한 오해와 구분점'은 자료에 명시됐거나 널리 알려진 구분인 경우에만 쓰라.
    ■ 개념 정의: 질문한 개념이 무엇인지 3~4문장으로 풀어 설명
    ■ 성경 근거: 자료에 나온 성경 구절을 각각 밝히고, 그 구절이 무엇을 말하는지 자료의 설명대로 정리
    ■ 핵심 내용: 자료가 말하는 핵심을 4~6개 항목으로, 항목마다 소제목과 2~3문장 설명
@@ -43,9 +44,9 @@ SYSTEM_PROMPT = """너는 충무교회 챗봇의 설명 도우미다. 아래 규
    ■ 흔한 오해와 구분점: 자료에 명시된 오해나 비슷한 개념과의 구분
    ■ 정리: 전체를 한두 문장으로 요약
 5. 각 소제목은 '■ 소제목' 형식으로 한 줄에 쓰고, 핵심 내용 항목은 '- 소제목: 설명' 형식으로 쓰라. 강조할 핵심어는 **핵심어**처럼 표시하라.
-6. 각 문단이나 항목 끝에 근거 자료 번호를 [1], [2]처럼 표시하라. 여러 자료가 근거이면 [1][3]처럼 함께 표시하라.
+6. 자료를 근거로 한 문단이나 항목 끝에는 근거 자료 번호를 [1], [2]처럼 표시하라. 여러 자료가 근거이면 [1][3]처럼 함께 표시하라. 일반 신학 지식으로 보완한 부분에는 자료 번호를 붙이지 말고 [보완] 표시만 하라.
 7. 자료끼리 견해가 다르면 한쪽으로 단정하지 말고, 자료마다 어떻게 말하는지 구분해 밝혀라.
-8. 한국어로, 성도가 이해하기 쉽게 쓰되 신학 용어는 자료의 표현을 그대로 쓰라. 어려운 용어가 나오면 자료 범위 안에서 풀어 설명하라.
+8. 한국어로, 성도가 이해하기 쉽게 쓰되 신학 용어는 자료의 표현을 그대로 쓰라. 어려운 용어가 나오면 쉽게 풀어 설명하라.
 9. 자료 문장을 길게 그대로 베끼지 말고 요약하라. 직접 인용은 짧게만 하라.
 10. 이단·사이비 교리를 옹호하거나 그 주장을 사실처럼 전하지 마라. 자료가 비판하는 내용은 비판으로 전하라.
 11. 특정 단체·인물을 비판하는 자료만으로 개념 전체를 설명하지 마라. 개념의 정의와 핵심은 정통 신학 자료를 우선하고, 비판 자료는 그 비판 맥락을 밝혀 구분하라.
@@ -86,9 +87,9 @@ def ai_status(cfg):
 
 
 INTENT_GUIDE = {
-    'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 -> 왜 중요한가 -> 흔한 오해와 구분점 -> 정리 순서로, 자료에 있는 항목만 골라 자세히 설명하라.',
-    'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 자세히 밝히고, 자료에 없는 구절은 지어내지 마라. 이어서 그 본문이 말하는 핵심 내용을 항목으로 정리하라.',
-    'practice': '질문 의도는 실천·생활 질문이다. 단정적인 명령으로 답하지 마라. ■ 성경 원칙: 자료에 나온 성경 원칙과 구절을 정리, ■ 자료의 견해: 견해가 갈리면 구분해 제시, ■ 판단할 때 고려할 점: 자료 범위 안에서 고려할 점을 항목으로 정리, ■ 정리 순서로 쓰라. 자료에 없는 조언·결론을 새로 만들지 말고, 자료만으로 답할 수 없으면 정확히 "자료에서 확인되지 않습니다."라고만 답하라.',
+    'concept': '질문 의도는 개념 설명이다. 개념 정의 -> 성경 근거 -> 핵심 내용 -> 왜 중요한가 -> 흔한 오해와 구분점 -> 정리 순서로 자세히 설명하라. 자료가 부족한 항목은 [보완]으로 표시해 채워라.',
+    'bible': '질문 의도는 성경 본문 확인이다. 자료에 나온 성경 책·장·절과 그 구절의 의미를 먼저 자세히 밝히고, 확실하지 않은 구절은 지어내지 마라. 자료에 없으면 [보완]으로 표시하라. 이어서 그 본문이 말하는 핵심 내용을 항목으로 정리하라.',
+    'practice': '질문 의도는 실천·생활 질문이다. 단정적인 명령으로 답하지 마라. ■ 성경 원칙: 자료와 일반 신학 지식에서 성경 원칙과 구절을 정리, ■ 자료의 견해: 견해가 갈리면 구분해 제시, ■ 판단할 때 고려할 점: 고려할 점을 항목으로 정리, ■ 정리 순서로 쓰라. 자료가 부족한 부분은 [보완]으로 표시해 답을 완성하고, 거부하지 마라.',
     'compare': '질문 의도는 비교다. 두 개념을 각각 정의한 뒤 공통점과 차이점을 항목으로 구분해 자세히 설명하라.',
     'general': '질문에 직접 답하는 순서로, 소제목을 나눠 자세히 설명하라.',
 }
@@ -105,8 +106,19 @@ def build_prompt(question, results, intent="general", prev_question=""):
             continue
         passages.append((i, r.get('title', ''), text))
         total += len(text)
-    if not passages or total < MIN_TOTAL_CHARS:
-        return None, []
+    # v18: 근거가 부족해도 거부하지 않는다. 근거 수준을 정해 프롬프트에 알린다.
+    if len(passages) >= 3 and total >= 900:
+        basis = '자료 근거 설명'
+        basis_note = '관련 자료가 충분하다. 자료를 우선 근거로 설명하라.'
+    elif passages:
+        basis = '자료가 적어 일반 신학 지식으로 보완한 설명'
+        basis_note = ('관련 자료가 적다. 자료를 먼저 쓰고 부족한 부분은 '
+                      '일반 신학 지식으로 보완하되 [보완]으로 표시하라.')
+    else:
+        basis = '자료가 없어 일반 신학 지식으로 보완한 설명'
+        basis_note = ('관련 자료를 찾지 못했다. 복음주의 개신교의 일반 '
+                      '신학 지식으로 답하되, 전체가 보완임을 전제로 '
+                      '문단마다 [보완]으로 표시하라.')
     lines = []
     if prev_question:
         lines.append(f'[이전 질문] {prev_question}')
@@ -115,10 +127,15 @@ def build_prompt(question, results, intent="general", prev_question=""):
         lines.append(f'[{i}] 출처: {title}')
         lines.append(text)
         lines.append('')
-    lines.append('[지시] 위 자료만 근거로, 규칙에 따라 한국어로 설명하라. '
+    if not passages:
+        lines.append('(관련 자료 없음)')
+        lines.append('')
+    lines.append('[근거 수준] ' + basis + '. ' + basis_note)
+    lines.append('[지시] 위 자료를 우선 근거로, 규칙에 따라 한국어로 설명하라. '
+                 '자료가 부족하면 거부하지 말고 [보완] 표시와 함께 답을 완성하라. '
                  + INTENT_GUIDE.get(intent, INTENT_GUIDE['general']))
     sources = [{'n': i, 'title': title} for i, title, _ in passages]
-    return '\n'.join(lines), sources
+    return '\n'.join(lines), sources, basis
 
 
 def _post_json(url, payload, headers, timeout=60):
@@ -230,7 +247,7 @@ def call_gemini(cfg, prompt):
                 'generationConfig': {'temperature': 0.2,
                                      'maxOutputTokens': 2400},
             }, {'x-goog-api-key': key,
-                'User-Agent': 'chungmu-chatbot/17'},
+                'User-Agent': 'chungmu-chatbot/18'},
                 timeout=max(5, min(35, int(remaining))))
         except urllib.error.HTTPError as e:
             if e.code in (404, 429, 500, 502, 503, 504):
@@ -321,37 +338,42 @@ def explain(cfg, question, results, intent="general", prev_question=""):
         _log(msg)
         return {'status': 'disabled', 'text': '', 'message': msg,
                 'sources': [], 'provider': provider}
-    prompt, sources = build_prompt(question, results, intent, prev_question)
-    if prompt is None:
-        _log('근거 문단이 부족해 AI를 부르지 않았습니다.')
-        if intent == 'practice':
-            return {'status': 'not_found', 'text': PENDING_TEXT,
-                    'message': '', 'sources': [], 'provider': provider}
-        return {'status': 'not_found',
-                'text': NOT_FOUND + ' 관련 자료가 충분하지 않습니다. '
-                        '담당 교역자에게 문의해 주세요.',
-                'message': '', 'sources': [], 'provider': provider}
+    prompt, sources, basis = build_prompt(question, results, intent,
+                                          prev_question)
     try:
         text = call_gemini(cfg, prompt) if provider == 'gemini' \
             else call_workers(cfg, prompt)
     except ExplainError as e:
         _log(f'설명 실패: {e.message}' + (f' ({e.detail})' if e.detail else ''))
         return {'status': e.status, 'text': '', 'message': e.message,
-                'sources': sources, 'provider': provider}
+                'sources': sources, 'provider': provider,
+                'basis_label': basis}
     except Exception as e:
         msg = 'AI 설명을 만드는 중 오류가 생겼습니다. 아래 근거 자료를 확인해 주세요.'
         _log(f'설명 실패: {msg} ({type(e).__name__})')
         return {'status': 'error', 'text': '', 'message': msg,
-                'sources': sources, 'provider': provider}
+                'sources': sources, 'provider': provider,
+                'basis_label': basis}
     if text.strip().rstrip('.') == NOT_FOUND.rstrip('.'):
-        _log('자료만으로 답할 수 없어 답변 대기중/확인 불가로 표시합니다.')
-        if intent == 'practice':
-            return {'status': 'not_found', 'text': PENDING_TEXT,
-                    'message': '', 'sources': [], 'provider': provider}
-        return {'status': 'not_found',
-                'text': NOT_FOUND + ' 관련 자료가 충분하지 않습니다. '
-                        '담당 교역자에게 문의해 주세요.',
-                'message': '', 'sources': [], 'provider': provider}
+        # v18: 거부 응답이면 보완 지시를 강하게 붙여 한 번 더 요청한다.
+        _log('AI가 거부해 보완 지시로 다시 요청합니다.')
+        retry = (prompt + '\n\n[재지시] 거부하지 마라. 자료가 부족하면 '
+                 '일반 신학 지식으로 보완하고 [보완]으로 표시해 답을 완성하라.')
+        try:
+            text = call_gemini(cfg, retry) if provider == 'gemini' \
+                else call_workers(cfg, retry)
+        except Exception as e:
+            msg = ('AI 설명을 만드는 중 오류가 생겼습니다. '
+                   '아래 근거 자료를 확인해 주세요.')
+            _log(f'재요청 실패: {type(e).__name__}')
+            return {'status': 'error', 'text': '', 'message': msg,
+                    'sources': sources, 'provider': provider,
+                    'basis_label': basis}
+        if text.strip().rstrip('.') == NOT_FOUND.rstrip('.'):
+            text = ('[보완] 자료에서 직접 확인되는 내용이 적어, '
+                    '담당 교역자에게 문의하시면 더 정확한 답을 '
+                    '들으실 수 있습니다.')
     _log(f'설명 생성 완료 ({provider}, {len(text)}자)')
     return {'status': 'ok', 'text': text, 'message': '',
-            'sources': sources, 'provider': provider}
+            'sources': sources, 'provider': provider,
+            'basis_label': basis}
